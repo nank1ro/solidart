@@ -36,7 +36,10 @@ class MapSignal<K, V> extends Signal<Map<K, V>>
 
     /// {@macro SignalBase.trackPreviousValue}
     super.trackPreviousValue,
-  });
+  }) : _nativeCastView = null;
+
+  MapSignal._sdkCast(super.initialValue)
+    : _nativeCastView = WeakReference(initialValue);
 
   @override
   Map<K, V> updateValue(Map<K, V> Function(Map<K, V> value) callback) =>
@@ -278,6 +281,12 @@ class MapSignal<K, V> extends Signal<Map<K, V>>
     return (type != UnmodifiableMapView<K, V>) && map.runtimeType == type;
   }
 
+  // These final SDK classes can be checked without calling a custom getter.
+  bool _isNativeMap(Map<K, V> map) =>
+      map is LinkedHashMap<K, V> ||
+      map is HashMap<K, V> ||
+      map is SplayTreeMap<K, V>;
+
   bool _hasStableSlot(Map<K, V> map, K key) =>
       map.runtimeType == _defaultMapType && _isValueKey(key);
 
@@ -463,7 +472,14 @@ class MapSignal<K, V> extends Signal<Map<K, V>>
   /// That means that you can do `mapWithStringKeys.cast<int,int>().remove("a")`
   /// successfully, even if it looks like it shouldn't have any effect.
   @override
-  Map<RK, RV> cast<RK, RV>() => MapSignal(_value.cast<RK, RV>());
+  Map<RK, RV> cast<RK, RV>() {
+    final source = _value;
+    final view = source.cast<RK, RV>();
+    if (_isNativeMap(source) || identical(source, _nativeCastView?.target)) {
+      return MapSignal._sdkCast(view);
+    }
+    return MapSignal(view);
+  }
 
   /// The number of key/value pairs in the map.
   @override
@@ -570,12 +586,9 @@ class MapSignal<K, V> extends Signal<Map<K, V>>
     final backing = _untrackedValue;
     // These SDK map types expose their length and keys without running
     // source callbacks. A view can run code or yield different keys on replay.
-    final nativeInput =
-        other is LinkedHashMap<K, V> ||
-        other is HashMap<K, V> ||
-        other is SplayTreeMap<K, V> ||
-        _hasNativeUnmodifiableType(other);
-    final inputLength = nativeInput ? other.length : null;
+    final inputLength = _isNativeMap(other) || _hasNativeUnmodifiableType(other)
+        ? other.length
+        : null;
     if (inputLength == 0) return backing.addAll(other);
 
     // Forward the original map so the backing can use its fast copy.
@@ -921,6 +934,8 @@ class MapSignal<K, V> extends Signal<Map<K, V>>
   @override
   Map<K, V> _copyPrevious(Map<K, V> map) => Map<K, V>.of(map);
 
+  // A cast may be replaced while the signal stays alive.
+  final WeakReference<Map<K, V>>? _nativeCastView;
   late final Set<Type> _sdkCastMapTypes = _buildSdkCastMapTypes();
 
   Set<Type> _buildSdkCastMapTypes() {
@@ -950,7 +965,10 @@ class MapSignal<K, V> extends Signal<Map<K, V>>
   }
 
   Map<Object?, Object?>? _widerMapEntries(Map<K, V> map) {
-    if (!_sdkCastMapTypes.contains(map.runtimeType)) return null;
+    if (!identical(map, _nativeCastView?.target) &&
+        !_sdkCastMapTypes.contains(map.runtimeType)) {
+      return null;
+    }
     final wider = map.cast<Object?, Object?>();
     // A cast view can also propagate an unrelated error from its source.
     var unreadable = false;

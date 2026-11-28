@@ -6784,6 +6784,62 @@ void main() {
   });
 
   group('edge cases of typed lists and cast maps (#208)', () {
+    for (final history in [false, true]) {
+      test('addAll through a signal cast from a custom base type, '
+          'history $history', () {
+        final oldDefault = SolidartConfig.trackPreviousValue;
+        SolidartConfig.trackPreviousValue = history;
+        addTearDown(() => SolidartConfig.trackPreviousValue = oldDefault);
+        final invalid = _OtherEntry();
+        final raw = <String, _Entry>{'a': invalid};
+        final original = MapSignal<Object?, Object?>(raw);
+        addTearDown(original.dispose);
+        final intermediate =
+            original.cast<String, _Entry>() as MapSignal<String, _Entry>;
+        addTearDown(intermediate.dispose);
+        final cast =
+            intermediate.cast<String, _ExpectedEntry>()
+                as MapSignal<String, _ExpectedEntry>;
+        addTearDown(cast.dispose);
+        final watch = _Watch(cast, Map<String, _ExpectedEntry>.of);
+
+        cast.addAll(const MapView<String, _ExpectedEntry>({}));
+
+        expect(raw, {'a': invalid});
+        expect(watch.calls, isEmpty);
+
+        final input = {'a': _ExpectedEntry(), 'b': _ExpectedEntry()};
+        cast.addAll(input);
+
+        expect(raw, input);
+        expect(watch.effectReruns, 1);
+        expect(watch.calls, [
+          [null, input],
+        ]);
+        expect(cast.untrackedHasPreviousValue, isFalse);
+      });
+
+      test('a signal cast keeps a custom MapBase traversal error, '
+          'history $history', () {
+        final oldDefault = SolidartConfig.trackPreviousValue;
+        SolidartConfig.trackPreviousValue = history;
+        addTearDown(() => SolidartConfig.trackPreviousValue = oldDefault);
+        final traversal =
+            _guarded(() => <Object>['bad'].cast<int>().first).error!
+                as TypeError;
+        final raw = <Object?, Object?>{'a': 'bad'};
+        final backing = _CustomCastMapBase(raw, traversal);
+        final original = MapSignal(backing);
+        addTearDown(original.dispose);
+        final cast = original.cast<String, int>() as MapSignal<String, int>;
+        addTearDown(cast.dispose);
+
+        expect(() => cast.addAll({'b': 2, 'c': 3}), throwsA(same(traversal)));
+        expect(raw, {'a': 'bad'});
+        expect(backing.castCalls, 1);
+      });
+    }
+
     test(
       'a verified cast change still notifies when only that slot changed',
       () {
@@ -7807,6 +7863,27 @@ class _FailingMapTraversal extends DelegatingMap<String, int> {
 
   @override
   void forEach(void Function(String, int) action) => onTraversal();
+}
+
+sealed class _Entry {}
+
+final class _ExpectedEntry extends _Entry {}
+
+final class _OtherEntry extends _Entry {}
+
+class _CustomCastMapBase extends _SharedMapCast<String, int>
+    implements MapBase<String, int> {
+  _CustomCastMapBase(super.raw, super.traversal);
+
+  @override
+  Type get runtimeType => throw StateError('unexpected type inspection');
+
+  @override
+  Map<K, V> cast<K, V>() {
+    if (K != String || V != int) return super.cast<K, V>();
+    castCalls++;
+    return this as Map<K, V>;
+  }
 }
 
 class _SharedMapCast<K, V> extends DelegatingMap<K, V> {
