@@ -1115,6 +1115,705 @@ void main() {
   });
 
   group('lazy collection history', () {
+    test('a coalesced removeWhere rejection ignores unavailable reads', () {
+      final values = [1, 2];
+      final backing = _ReentrantList(values);
+      final s = ListSignal<int>([], trackPreviousValue: false)..value = backing;
+      addTearDown(s.dispose);
+      final seen = <List<int>>[];
+      final effect = Effect(() {
+        s.value;
+        seen.add(List.of(values));
+      });
+      addTearDown(effect.dispose);
+      final error = UnsupportedError('removal rejected');
+
+      expect(
+        () => batch(
+          () => s.removeWhere((_) {
+            backing.onLength = () {
+              s
+                ..value = [50]
+                ..value = backing;
+              var targetReads = 0;
+              backing.onRead = (index) {
+                if (index == 1 && ++targetReads <= 2) {
+                  throw StateError('slot unavailable');
+                }
+              };
+            };
+            throw error;
+          }),
+        ),
+        throwsA(same(error)),
+      );
+      expect(seen, [
+        [1, 2],
+      ]);
+    });
+
+    for (final history in [false, true]) {
+      for (final computed in [false, true]) {
+        test('append reports after a coalesced backing restoration, '
+            'history $history, computed $computed', () {
+          final backing = _ReentrantList([1, 2]);
+          final s = ListSignal<int>([], trackPreviousValue: history)
+            ..value = backing;
+          addTearDown(s.dispose);
+          final length = Computed(() => s.value.length);
+          addTearDown(length.dispose);
+          final seen = <int>[];
+          if (computed) {
+            expect(length.value, 2);
+          } else {
+            final effect = Effect(() => seen.add(length.value));
+            addTearDown(effect.dispose);
+          }
+          backing.afterAdd = () {
+            backing.onLength = () {
+              s
+                ..value = [50]
+                ..value = backing;
+            };
+          };
+
+          if (computed) {
+            s.add(3);
+          } else {
+            batch(() => s.add(3));
+            expect(seen, [2, 3]);
+          }
+          expect(length.value, 3);
+          expect(s.untrackedPreviousValue, history ? [1, 2] : null);
+        });
+      }
+
+      for (final (changesSlot, atComparison) in [
+        (false, false),
+        (false, true),
+        (true, false),
+        (true, true),
+      ]) {
+        test('a rejected removal compares contents after a coalesced restore, '
+            'history $history, changes slot $changesSlot, '
+            'at comparison $atComparison', () {
+          final values = [1, 2];
+          final backing = _RejectingRemovalList(
+            values,
+            changesSlot: changesSlot,
+          );
+          final s = ListSignal<int>([], trackPreviousValue: history)
+            ..value = backing;
+          addTearDown(s.dispose);
+          final seen = <List<int>>[];
+          final effect = Effect(() {
+            s.value;
+            seen.add(List.of(values));
+          });
+          addTearDown(effect.dispose);
+          void restore() {
+            s
+              ..value = [50]
+              ..value = backing;
+          }
+
+          backing.afterRemoveAt = () {
+            if (atComparison) {
+              backing.onLength = restore;
+            } else {
+              restore();
+            }
+          };
+
+          expect(
+            () => batch(() => s.removeAt(1)),
+            throwsA(same(backing.error)),
+          );
+
+          expect(seen, [
+            [1, 2],
+            if (changesSlot) [1, 9],
+          ]);
+        });
+      }
+
+      test('append avoids a duplicate after its final sample writes in place, '
+          'history $history', () {
+        final values = [1, 2];
+        final backing = _ReentrantList(values);
+        final s = ListSignal<int>([], trackPreviousValue: history)
+          ..value = backing;
+        addTearDown(s.dispose);
+        final seen = <List<int>>[];
+        final effect = Effect(() {
+          s.value;
+          seen.add(List.of(values));
+        });
+        addTearDown(effect.dispose);
+        backing.afterAdd = () => backing.onLength = () => s[0] = 7;
+
+        s.add(3);
+
+        expect(seen, [
+          [1, 2],
+          [7, 2, 3],
+        ]);
+        expect(s.untrackedPreviousValue, history ? [1, 2, 3] : null);
+      });
+
+      for (final reject in [false, true]) {
+        test('a sample preserves history when the restore already notified, '
+            'history $history, reject $reject', () {
+          final values = [1, 2];
+          final intermediate = [50];
+          final backing = reject
+              ? _RejectingRemovalList(values, changesSlot: true)
+              : _ReentrantList(values);
+          final s = ListSignal<int>([], trackPreviousValue: history)
+            ..value = backing;
+          addTearDown(s.dispose);
+          final seen = <List<int>>[];
+          final effect = Effect(() {
+            final current = s.value;
+            seen.add(List.of(identical(current, backing) ? values : current));
+          });
+          addTearDown(effect.dispose);
+
+          void restoreOnLength() {
+            backing.onLength = () {
+              s
+                ..value = intermediate
+                ..value = backing;
+            };
+          }
+
+          if (reject) {
+            backing.afterRemoveAt = restoreOnLength;
+            expect(() => s.removeAt(1), throwsUnsupportedError);
+          } else {
+            backing.afterAdd = restoreOnLength;
+            s.add(3);
+          }
+
+          expect(seen, [
+            [1, 2],
+            intermediate,
+            if (reject) [1, 9] else [1, 2, 3],
+          ]);
+          expect(s.untrackedPreviousValue, same(history ? intermediate : null));
+        });
+      }
+
+      test('unavailable slot reads do not turn a coalesced rejection into a '
+          'change, history $history', () {
+        final values = [1, 2];
+        final intermediate = [50];
+        final backing = _RejectingRemovalList(values, changesSlot: false);
+        final s = ListSignal<int>([], trackPreviousValue: history)
+          ..value = backing;
+        addTearDown(s.dispose);
+        final seen = <List<int>>[];
+        final effect = Effect(() {
+          s.value;
+          seen.add(List.of(values));
+        });
+        addTearDown(effect.dispose);
+        backing.afterRemoveAt = () {
+          backing.onLength = () {
+            s
+              ..value = intermediate
+              ..value = backing;
+            var targetReads = 0;
+            backing.onRead = (index) {
+              if (index == 1 && ++targetReads <= 2) {
+                throw StateError('slot unavailable');
+              }
+            };
+          };
+        };
+
+        expect(() => batch(() => s.removeAt(1)), throwsA(same(backing.error)));
+        expect(seen, [
+          [1, 2],
+        ]);
+        expect(s.untrackedPreviousValue, same(history ? intermediate : null));
+      });
+
+      for (final (batched, restoreBeforeAppend) in [
+        (false, false),
+        (false, true),
+        (true, false),
+      ]) {
+        test('append reports after restoring a backing detached by a sample, '
+            'history $history, batched $batched, '
+            'restore before append $restoreBeforeAppend', () {
+          final values = [1, 2];
+          final intermediate = [50];
+          final backing = _ReentrantList(values);
+          final s = ListSignal<int>([], trackPreviousValue: history)
+            ..value = backing;
+          addTearDown(s.dispose);
+          final seen = <List<int>>[];
+          final effect = Effect(() {
+            final current = s.value;
+            seen.add(List.of(identical(current, backing) ? values : current));
+          });
+          addTearDown(effect.dispose);
+          backing.onRead = (index) {
+            if (index != 1) return;
+            backing
+              ..onRead = null
+              ..onLength = () => s.value = intermediate;
+          };
+
+          void restore() {
+            if (!batched) {
+              backing.onRead = (index) {
+                if (index == 1) throw StateError('slot unavailable');
+              };
+            }
+            s.value = backing;
+          }
+
+          if (restoreBeforeAppend) {
+            backing.beforeAdd = restore;
+          } else {
+            backing.afterAdd = restore;
+          }
+
+          if (batched) {
+            batch(() => s.add(3));
+          } else {
+            s.add(3);
+          }
+
+          expect(seen, [
+            [1, 2],
+            if (!batched) intermediate,
+            if (restoreBeforeAppend) [1, 2],
+            [1, 2, 3],
+          ]);
+          expect(
+            s.untrackedPreviousValue,
+            same(history && !restoreBeforeAppend ? intermediate : null),
+          );
+        });
+      }
+
+      for (final (restoreDuringSample, batched) in [
+        (false, true),
+        (true, true),
+        (true, false),
+      ]) {
+        test('a detached snapshot detects a partial removal after restoration, '
+            'history $history, restore during sample $restoreDuringSample, '
+            'batched $batched', () {
+          final values = [1, 2];
+          final backing = _RejectingRemovalList(
+            values,
+            changesSlot: !restoreDuringSample,
+          );
+          final s = ListSignal<int>([], trackPreviousValue: history)
+            ..value = backing;
+          addTearDown(s.dispose);
+          final changedSlot = Computed(
+            () => restoreDuringSample ? s.value.first : s.value.last,
+          );
+          addTearDown(changedSlot.dispose);
+          final seen = <int>[];
+          final effect = Effect(() => seen.add(changedSlot.value));
+          addTearDown(effect.dispose);
+          backing
+            ..onRead = (index) {
+              if (index != 1) return;
+              backing
+                ..onRead = null
+                ..onLength = () {
+                  s.value = [50];
+                  if (restoreDuringSample) s.value = backing;
+                };
+            }
+            ..afterRemoveAt = () {
+              if (restoreDuringSample) {
+                values[0] = 9;
+              } else {
+                s.value = backing;
+              }
+            };
+
+          void remove() => s.removeAt(1);
+          expect(
+            batched ? () => batch(remove) : remove,
+            throwsA(same(backing.error)),
+          );
+
+          final initial = restoreDuringSample ? 1 : 2;
+          expect(seen, [
+            initial,
+            if (!batched) ...[50, initial],
+            9,
+          ]);
+        });
+      }
+
+      test('a readable removal target supplements an incomplete snapshot, '
+          'history $history', () {
+        final backing = _RejectingRemovalList([1, 2], changesSlot: true);
+        final s = ListSignal<int>([], trackPreviousValue: history)
+          ..value = backing;
+        addTearDown(s.dispose);
+        final seen = <int>[];
+        final effect = Effect(() => seen.add(s.value[1]));
+        addTearDown(effect.dispose);
+        var targetReads = 0;
+        backing.onRead = (index) {
+          if (index != 1) return;
+          if (++targetReads == 1) throw StateError('iterator slot unavailable');
+          backing
+            ..onRead = null
+            ..onLength = () {
+              s
+                ..value = [50, 60]
+                ..value = backing;
+            };
+          throw StateError('snapshot slot unavailable');
+        };
+
+        expect(() => batch(() => s.removeAt(1)), throwsA(same(backing.error)));
+        expect(seen, [2, 9]);
+      });
+
+      test('a rejected append with an unavailable slot stays silent, '
+          'history $history', () {
+        final values = [1, 2];
+        final backing = _ReentrantList(values);
+        final s = ListSignal<int>([], trackPreviousValue: history)
+          ..value = backing;
+        addTearDown(s.dispose);
+        final seen = <List<int>>[];
+        final effect = Effect(() {
+          s.value;
+          seen.add(List.of(values));
+        });
+        addTearDown(effect.dispose);
+        final error = UnsupportedError('append rejected');
+        backing.beforeAdd = () {
+          backing.onRead = (index) {
+            if (index == 0) throw StateError('slot unavailable');
+          };
+          throw error;
+        };
+
+        expect(() => s.add(3), throwsA(same(error)));
+        expect(seen, [values]);
+        expect(s.untrackedPreviousValue, history ? isEmpty : isNull);
+      });
+
+      for (final changesSlot in [false, true]) {
+        test('a successful resize retries an unavailable comparison slot, '
+            'history $history, changes slot $changesSlot', () {
+          final values = [1, 2];
+          final intermediate = [50];
+          final backing = _ReentrantList(values);
+          final s = ListSignal<int>([], trackPreviousValue: history)
+            ..value = backing;
+          addTearDown(s.dispose);
+          final seen = <List<int>>[];
+          final effect = Effect(() {
+            s.value;
+            seen.add(List.of(values));
+          });
+          addTearDown(effect.dispose);
+          backing.afterAdd = () {
+            values.removeLast();
+            if (changesSlot) values[0] = 9;
+            backing.onLength = () {
+              s
+                ..value = intermediate
+                ..value = backing;
+              backing.onRead = (index) {
+                if (index != 0) return;
+                backing.onRead = null;
+                throw StateError('slot unavailable');
+              };
+            };
+          };
+
+          batch(() => s.add(3));
+          expect(seen, [
+            [1, 2],
+            if (changesSlot) [9, 2],
+          ]);
+          if (!changesSlot) {
+            expect(
+              s.untrackedPreviousValue,
+              same(history ? intermediate : null),
+            );
+          }
+        });
+      }
+
+      for (final notifyDuringLength in [false, true]) {
+        test('an observation can deliver an intermediate value, '
+            'history $history, notify during length $notifyDuringLength', () {
+          final values = [1, 2];
+          final backing = _RejectingRemovalList(values, changesSlot: false);
+          final s = ListSignal<int>([], trackPreviousValue: history)
+            ..value = backing;
+          addTearDown(s.dispose);
+          final seen = <List<int>>[];
+          final effect = Effect(() {
+            final current = s.value;
+            seen.add(List.of(identical(current, backing) ? values : current));
+          });
+          addTearDown(effect.dispose);
+          void notifyThenWrite() {
+            s.notifyListeners();
+            values[0] = 8;
+          }
+
+          backing.afterRemoveAt = () {
+            s
+              ..value = [50]
+              ..value = backing;
+            values[0] = 7;
+            if (notifyDuringLength) {
+              backing.onLength = notifyThenWrite;
+            } else {
+              backing.onRead = (index) {
+                if (index == 0) {
+                  backing.onRead = null;
+                  notifyThenWrite();
+                }
+              };
+            }
+          };
+
+          expect(() => s.removeAt(1), throwsA(same(backing.error)));
+          expect(seen, [
+            [1, 2],
+            [50],
+            [1, 2],
+            [7, 2],
+            [8, 2],
+          ]);
+        });
+      }
+
+      test('a notification before the removal keeps later changes visible, '
+          'history $history', () {
+        final values = [1, 2];
+        final backing = _RejectingRemovalList(values, changesSlot: false);
+        final s = ListSignal<int>([], trackPreviousValue: history)
+          ..value = backing;
+        addTearDown(s.dispose);
+        final last = Computed(() => s.value[1]);
+        addTearDown(last.dispose);
+        final seen = <int>[];
+        final effect = Effect(() => seen.add(last.value));
+        addTearDown(effect.dispose);
+        backing.afterRemoveAt = () {
+          s.notifyListeners();
+          values[1] = 9;
+        };
+
+        expect(() => s.removeAt(1), throwsA(same(backing.error)));
+        expect(seen, [2, 9]);
+      });
+
+      test('a restoration check sees a raw write after a nested write, '
+          'history $history', () {
+        final values = [1, 2];
+        final backing = _RejectingRemovalList(values, changesSlot: true);
+        final s = ListSignal<int>([], trackPreviousValue: history)
+          ..value = backing;
+        addTearDown(s.dispose);
+        final seen = <List<int>>[];
+        final effect = Effect(() {
+          final current = s.value;
+          seen.add(List.of(identical(current, backing) ? values : current));
+        });
+        addTearDown(effect.dispose);
+        backing.afterRemoveAt = () {
+          s
+            ..value = [50]
+            ..value = backing;
+          backing.onLength = () {
+            s[0] = 6;
+            s.notifyListeners();
+            values[0] = 7;
+          };
+        };
+
+        expect(() => s.removeAt(1), throwsA(same(backing.error)));
+        expect(seen.last, [7, 9]);
+      });
+
+      test('a restoration check retains history from a later restoration, '
+          'history $history', () {
+        final values = [1, 2];
+        final backing = _ReentrantList(values);
+        final s = ListSignal<int>([], trackPreviousValue: history)
+          ..value = backing;
+        addTearDown(s.dispose);
+        final seen = <List<int>>[];
+        final effect = Effect(() {
+          final current = s.value;
+          seen.add(List.of(identical(current, backing) ? values : current));
+        });
+        addTearDown(effect.dispose);
+        final intermediate = [51];
+        final error = UnsupportedError('append rejected');
+        backing.beforeAdd = () {
+          s.value = [50];
+          backing.onRead = (index) {
+            if (index == 1) throw StateError('slot unavailable');
+          };
+          s.value = backing;
+          backing
+            ..onRead = null
+            ..onLength = () {
+              s
+                ..value = intermediate
+                ..value = backing;
+            };
+          values[0] = 4;
+          throw error;
+        };
+
+        expect(() => s.add(3), throwsA(same(error)));
+        expect(seen.last, [4, 2]);
+        expect(s.untrackedPreviousValue, same(history ? intermediate : null));
+      });
+
+      for (final restores in [false, true]) {
+        test('a check reports the final value after publishing an intermediate '
+            'one, history $history, restores $restores', () {
+          final values = [1, 2];
+          final backing = _ReentrantList(values);
+          final s = ListSignal<int>([], trackPreviousValue: history)
+            ..value = backing;
+          addTearDown(s.dispose);
+          final first = Computed(() => s.value[0]);
+          addTearDown(first.dispose);
+          final seen = <int>[];
+          final effect = Effect(() => seen.add(first.value));
+          addTearDown(effect.dispose);
+          final error = UnsupportedError('append rejected');
+          backing.beforeAdd = () {
+            if (restores) {
+              s
+                ..value = [50]
+                ..value = backing;
+            }
+            values[0] = 7;
+            backing.onRead = (index) {
+              if (index != 0) return;
+              backing.onRead = null;
+              s.notifyListeners();
+              values[0] = 1;
+            };
+            throw error;
+          };
+
+          expect(() => s.add(3), throwsA(same(error)));
+          expect(seen, [
+            1,
+            if (restores) ...[50, 1],
+            7,
+            1,
+          ]);
+          expect(first.value, 1);
+        });
+      }
+
+      for (final (interrupts, throwsOnRead) in [
+        (1, false),
+        (2, false),
+        (1, true),
+      ]) {
+        test('restoration snapshots retry an interrupted read once, '
+            'history $history, interruptions $interrupts, '
+            'throws on read $throwsOnRead', () {
+          final values = [1, 2];
+          final backing = _RejectingRemovalList(values, changesSlot: false);
+          final s = ListSignal<int>([], trackPreviousValue: history)
+            ..value = backing;
+          addTearDown(s.dispose);
+          final seen = <List<int>>[];
+          final effect = Effect(() {
+            final current = s.value;
+            seen.add(List.of(identical(current, backing) ? values : current));
+          });
+          addTearDown(effect.dispose);
+          backing.afterRemoveAt = () {
+            s.value = [50];
+            backing.onLength = () {
+              if (throwsOnRead) throw StateError('length unavailable');
+              s[0] = 51;
+              if (interrupts == 2) backing.onLength = () => s[0] = 52;
+            };
+            s.value = backing;
+            if (interrupts == 1) values[1] = 9;
+          };
+
+          expect(() => s.removeAt(1), throwsA(same(backing.error)));
+          expect(seen, [
+            [1, 2],
+            [50],
+            if (!throwsOnRead) [51],
+            if (interrupts == 2) [52],
+            [1, 2],
+            if (interrupts == 1) [1, 9],
+          ]);
+          if (interrupts == 1) {
+            expect(s.untrackedPreviousValue, history ? [1, 2] : null);
+          }
+        });
+      }
+
+      for (final (unreadableAtRestore, transient) in [
+        (true, false),
+        (true, true),
+        (false, false),
+      ]) {
+        test('a restored list reports readable slot changes, '
+            'history $history, unreadable at restore $unreadableAtRestore, '
+            'transient $transient', () {
+          final values = [1, 2];
+          final backing = _RejectingRemovalList(values, changesSlot: false);
+          final s = ListSignal<int>([], trackPreviousValue: history)
+            ..value = backing;
+          addTearDown(s.dispose);
+          final last = Computed(() => s.value.last);
+          addTearDown(last.dispose);
+          final seen = <int>[];
+          final effect = Effect(() => seen.add(last.value));
+          addTearDown(effect.dispose);
+          backing.afterRemoveAt = () {
+            s.value = [50];
+            void read(int index) {
+              if (index != 0) return;
+              if (transient) backing.onRead = null;
+              throw StateError('slot unavailable');
+            }
+
+            if (unreadableAtRestore) backing.onRead = read;
+            s.value = backing;
+            if (!unreadableAtRestore) backing.onRead = read;
+            values[1] = 9;
+          };
+
+          expect(() => s.removeAt(1), throwsA(same(backing.error)));
+          expect(seen, [2, 50, 2, 9]);
+          expect(
+            s.untrackedPreviousValue,
+            history && (!unreadableAtRestore || transient) ? [1, 2] : null,
+          );
+        });
+      }
+    }
+
     test(
       'an invalidated slot sample refreshes length before reading again',
       () {

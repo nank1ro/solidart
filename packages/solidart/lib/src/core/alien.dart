@@ -144,6 +144,9 @@ class _AlienSignal<T> extends alien.SignalNode<Option<T>> {
 
   late final saved = _SavedInput(this);
 
+  // Counts changes accepted by the reactive graph. Equal assignments can
+  // replace the pending value without committing a change.
+  int committedChanges = 0;
   bool forceDirty = false;
   bool _readingDirtyValue = false;
 
@@ -190,22 +193,19 @@ class _AlienSignal<T> extends alien.SignalNode<Option<T>> {
     currentValue = pendingValue;
     flags = alien_system.ReactiveFlags.mutable;
 
+    final bool changed;
     if (forceDirty) {
       forceDirty = false;
-      return true;
+      changed = true;
+    } else if (previousValue is None<T> || currentValue is None<T>) {
+      changed = previousValue is! None<T> || currentValue is! None<T>;
+    } else {
+      changed = !parent._compare(
+        previousValue.safeUnwrap(),
+        currentValue.safeUnwrap(),
+      );
     }
-
-    if (previousValue is None<T> || currentValue is None<T>) {
-      return previousValue is! None<T> || currentValue is! None<T>;
-    }
-
-    if (!parent._compare(
-      previousValue.safeUnwrap(),
-      currentValue.safeUnwrap(),
-    )) {
-      return true;
-    }
-
-    return false;
+    if (changed) committedChanges++;
+    return changed;
   }
 }

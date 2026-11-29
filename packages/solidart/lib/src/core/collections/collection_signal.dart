@@ -879,11 +879,14 @@ mixin _CollectionSignal<C extends Object> on Signal<C> {
     var changed = false;
     ({C? previous})? replacementChange;
     var changedAfterRestore = false;
+    var writeDuringRestoreCheck = false;
     errors.run(() {
       if (!nested) replacementChange = _changedReplacement(collection);
       if (!identical(_untrackedValue, collection)) return;
       if (restoration != null) {
+        final version = _mutationVersion;
         changedAfterRestore = untracked(() => restoration.differs(collection));
+        writeDuringRestoreCheck = version != _mutationVersion;
         if (!identical(_untrackedValue, collection)) return;
         if (changedAfterRestore || !restoration.mayCoalesce) {
           changed = changedAfterRestore;
@@ -929,7 +932,10 @@ mixin _CollectionSignal<C extends Object> on Signal<C> {
       if (replacementChange case final replacement?) {
         if (replacement.previous case final before?) _setPreviousValue(before);
       } else if (restoration != null) {
-        _setRestoredPreviousValue(restoration.previous);
+        // A reentrant write during the check can already have set history.
+        if (!writeDuringRestoreCheck) {
+          _setRestoredPreviousValue(restoration.previous);
+        }
       } else if (previous != null) {
         _setPreviousValue(previous);
       } else if (trackPreviousValue && (undo != null || copyPrevious != null)) {
