@@ -768,10 +768,10 @@ mixin _CollectionSignal<C extends Object> on Signal<C> {
   /// A changed collection then has no previous value to report.
   ///
   /// Nested writes are always checked. Use [slotChanged] for bounded writes
-  /// or [bulkCheck] for a full comparison. Pass [initialLength] if the caller
-  /// reads the length before sampling a slot. A sample with a null value
-  /// skips the length comparison. A list resize can move elements and then
-  /// throw.
+  /// or [bulkCheck] for a full comparison. Pass [initialLength] to supply a
+  /// pre-write length sample and its comparison with the final length.
+  /// A sample with a null value skips the length comparison.
+  /// A list resize can move elements and then throw.
   /// Set [comparesAllElements] if the bulk check also covers nested resizes.
   /// In that case, [failedResizeChanged] compares the elements with the
   /// history copy, if one exists. A nested mutation leaves that check to the
@@ -782,7 +782,7 @@ mixin _CollectionSignal<C extends Object> on Signal<C> {
   R _mutate<R>(
     R Function(C collection) mutation, {
     C? backing,
-    ({int? value})? initialLength,
+    ({int? value, bool Function(int) differs})? initialLength,
     bool Function() Function(C, C?)? bulkCheck,
     bool Function()? slotChanged,
     bool Function(C, C)? failedResizeChanged,
@@ -894,7 +894,10 @@ mixin _CollectionSignal<C extends Object> on Signal<C> {
       final before = previous;
       changed =
           nestedChanged ||
-          (length != null && length != _lengthOf(collection)) ||
+          (length != null &&
+              (initialLength == null
+                  ? length != _lengthOf(collection)
+                  : initialLength.differs(length))) ||
           (slotCheck?.call() ?? false) ||
           (!nested &&
               !comparesAllElements &&

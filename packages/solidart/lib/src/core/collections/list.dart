@@ -1017,14 +1017,7 @@ class ListSignal<E> extends Signal<List<E>>
       return retryVersion == _mutationVersion ? retry : null;
     });
 
-    var length = readLength();
-    List<E> restorePrevious(List<E> _) => before.cast<E>();
-    final stable = version == _mutationVersion;
-    final restore = trackPreviousValue && readable && stable
-        ? restorePrevious
-        : null;
-    bool Function()? failedSlotChanged;
-    if (!stable && removalIndex != null && identical(list, _untrackedValue)) {
+    bool Function()? sampleRemovalSlot(int removalIndex) {
       // A fresh read can still establish whether a rejected removal wrote
       // its target slot. Use the current length for removeLast.
       ({int index, E value})? readSlot() {
@@ -1043,19 +1036,83 @@ class ListSignal<E> extends Signal<List<E>>
 
       final slotVersion = _mutationVersion;
       final oldSlot = untracked(readSlot);
+      if (slotVersion != _mutationVersion || oldSlot == null) return null;
+      return () => untracked(() {
+        if (slotVersion != _mutationVersion) return false;
+        final newSlot = readSlot();
+        return slotVersion == _mutationVersion &&
+            newSlot != null &&
+            newSlot.index == oldSlot.index &&
+            !identical(newSlot.value, oldSlot.value);
+      });
+    }
+
+    var length = readLength();
+    final interrupted = length == null;
+    final stable = version == _mutationVersion;
+    bool Function()? failedSlotChanged;
+    if (!stable && removalIndex != null && identical(list, _untrackedValue)) {
+      final slotVersion = _mutationVersion;
+      failedSlotChanged = sampleRemovalSlot(removalIndex);
       if (slotVersion != _mutationVersion) {
-        length = readLength();
-      } else if (oldSlot != null) {
-        failedSlotChanged = () => untracked(() {
-          if (slotVersion != _mutationVersion) return false;
-          final newSlot = readSlot();
-          return slotVersion == _mutationVersion &&
-              newSlot != null &&
-              newSlot.index == oldSlot.index &&
-              !identical(newSlot.value, oldSlot.value);
-        });
+        try {
+          length = readLength();
+        } on Object {
+          // The slot read invalidated the old length. Recovery is optional.
+          length = null;
+        }
       }
     }
+    final recoverLength =
+        (length == null || (interrupted && trackPreviousValue)) &&
+        identical(list, _untrackedValue);
+    if (recoverLength) {
+      // Try once to recover the length and history after interrupted reads.
+      // The change check still uses the length and guarded slot sample.
+      final recoveryVersion = _mutationVersion;
+      try {
+        final snapshot = trackPreviousValue
+            ? untracked(() => _saveResize(list))
+            : null;
+        if (snapshot != null && recoveryVersion == _mutationVersion) {
+          version = recoveryVersion;
+          (before, readable) = snapshot;
+          length = before.length;
+        }
+        length = readLength();
+      } on Object {
+        // A failed observation must leave the backing operation in charge.
+        if (recoveryVersion != _mutationVersion) length = null;
+      }
+      if (recoveryVersion != _mutationVersion &&
+          failedSlotChanged != null &&
+          removalIndex != null &&
+          identical(list, _untrackedValue)) {
+        // Recovery invalidated the original slot sample. Refresh it once.
+        final slotVersion = _mutationVersion;
+        failedSlotChanged = sampleRemovalSlot(removalIndex);
+        if (slotVersion != _mutationVersion) length = null;
+      }
+    }
+    bool lengthDiffers(int previousLength) => untracked(() {
+      if (!interrupted && !recoverLength) return list.length != previousLength;
+
+      // Use the recovered length only if the final read also succeeds
+      // without a write. A failed read leaves the guarded slot check in place.
+      final version = _mutationVersion;
+      try {
+        final length = list.length;
+        return version == _mutationVersion && length != previousLength;
+      } on Object {
+        return false;
+      }
+    });
+
+    List<E> restorePrevious(List<E> _) => before.cast<E>();
+    final restore =
+        trackPreviousValue && readable && version == _mutationVersion
+        ? restorePrevious
+        : null;
     final check = stable
         ? () => untracked(
             () => _rangeChanged(list, 0, before.length, before, 0),
@@ -1064,7 +1121,7 @@ class ListSignal<E> extends Signal<List<E>>
     return _mutate(
       write,
       backing: list,
-      initialLength: (value: length),
+      initialLength: (value: length, differs: lengthDiffers),
       undo: restore,
       copyPrevious: restore == null ? (_) => null : null,
       slotChanged: checkOnSuccess ? check : null,

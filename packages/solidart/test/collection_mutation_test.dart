@@ -351,6 +351,7 @@ class _ReentrantList extends ListBase<int> {
   void Function()? onLength;
   void Function()? beforeAdd;
   void Function()? afterAdd;
+  void Function()? afterRemoveAt;
   void Function()? onWrite;
 
   @override
@@ -360,6 +361,13 @@ class _ReentrantList extends ListBase<int> {
     callback?.call();
     _elements.add(value);
     afterAdd?.call();
+  }
+
+  @override
+  int removeAt(int index) {
+    final removed = super.removeAt(index);
+    afterRemoveAt?.call();
+    return removed;
   }
 
   @override
@@ -403,13 +411,14 @@ class _ReentrantLengthList extends DelegatingList<int> {
 }
 
 class _SnapshotLengthList extends _ReentrantLengthList {
-  _SnapshotLengthList(super.base, this.observeLength);
+  _SnapshotLengthList(super.base);
 
-  final void Function() observeLength;
+  void Function()? onSnapshotLength;
 
   @override
   Iterator<int> get iterator {
-    onLength = observeLength;
+    onLength = onSnapshotLength;
+    onSnapshotLength = null;
     return super.iterator;
   }
 }
@@ -423,11 +432,31 @@ class _RejectingRemovalList extends _ReentrantList {
   @override
   int removeAt(int index) {
     if (changesSlot) _elements[index] = 9;
+    afterRemoveAt?.call();
     throw error;
   }
 
   @override
   int removeLast() => removeAt(length - 1);
+}
+
+void _interruptResizeLengthSamples(
+  _ReentrantList backing,
+  ListSignal<int> signal, {
+  void Function()? afterWrites,
+}) {
+  backing.onRead = (index) {
+    if (index != backing._elements.length - 1) return;
+    backing
+      ..onRead = null
+      ..onLength = () {
+        signal[0] = 7;
+        backing.onLength = () {
+          signal[0] = 8;
+          afterWrites?.call();
+        };
+      };
+  };
 }
 
 class _StaleLengthRemovalList extends _RejectingRemovalList {
@@ -462,6 +491,15 @@ class _UnstableLengthRemovalList extends _RejectingRemovalList {
 class _RegeneratingRemovalList extends _RegeneratingObjects {
   var _first = _Same(1);
   void Function()? onRead;
+  void Function()? onLength;
+
+  @override
+  int get length {
+    final callback = onLength;
+    onLength = null;
+    callback?.call();
+    return super.length;
+  }
 
   @override
   _Same operator [](int index) {
@@ -1172,6 +1210,277 @@ void main() {
         );
       });
     }
+
+    for (final history in [false, true]) {
+      for (final append in [false, true]) {
+        test('a resize recovers after two interrupted length samples, '
+            'history $history, append $append', () {
+          final values = [1, 2];
+          final backing = _SnapshotLengthList(values);
+          final s = ListSignal<int>([], trackPreviousValue: history)
+            ..value = backing;
+          addTearDown(s.dispose);
+          final seen = <List<int>>[];
+          final effect = Effect(() {
+            s.value;
+            seen.add(List.of(values));
+          });
+          addTearDown(effect.dispose);
+          backing.onSnapshotLength = () {
+            s[0] = 7;
+            backing.onLength = () => s[0] = 8;
+          };
+
+          if (append) {
+            s.add(3);
+          } else {
+            expect(s.removeAt(1), 2);
+          }
+
+          final expected = append ? [8, 2, 3] : [8];
+          expect(values, expected);
+          expect(seen, [
+            [1, 2],
+            [7, 2],
+            [8, 2],
+            expected,
+          ]);
+          expect(s.untrackedPreviousValue, history ? [8, 2] : null);
+        });
+      }
+
+      test('a failed recovered length check preserves a partial removal, '
+          'history $history', () {
+        final values = [1, 2];
+        final backing = _RejectingRemovalList(values, changesSlot: true);
+        final s = ListSignal<int>([], trackPreviousValue: history)
+          ..value = backing;
+        addTearDown(s.dispose);
+        final seen = <List<int>>[];
+        final effect = Effect(() {
+          s.value;
+          seen.add(List.of(values));
+        });
+        addTearDown(effect.dispose);
+        _interruptResizeLengthSamples(backing, s);
+        backing.afterRemoveAt = () {
+          backing.onLength = () => throw StateError('length unavailable');
+        };
+
+        final secondaryErrors = <Object>[];
+        runZonedGuarded(
+          () => expect(() => s.removeAt(1), throwsA(same(backing.error))),
+          (error, _) => secondaryErrors.add(error),
+        );
+
+        expect(secondaryErrors, isEmpty);
+        expect(seen, [
+          [1, 2],
+          [7, 2],
+          [8, 2],
+          [8, 9],
+        ]);
+      });
+
+      test('a failed length refresh preserves the original removal error, '
+          'history $history', () {
+        final backing = _RejectingRemovalList([1, 2], changesSlot: false);
+        final s = ListSignal<int>([], trackPreviousValue: history)
+          ..value = backing;
+        addTearDown(s.dispose);
+        _interruptResizeLengthSamples(
+          backing,
+          s,
+          afterWrites: () {
+            backing.onRead = (index) {
+              if (index != 1) return;
+              backing.onRead = null;
+              s[0] = 9;
+              backing.onLength = () => throw StateError('length unavailable');
+            };
+          },
+        );
+
+        expect(() => s.removeAt(1), throwsA(same(backing.error)));
+        expect(s.untrackedValue, [9, 2]);
+        expect(s.untrackedPreviousValue, history ? [8, 2] : null);
+      });
+
+      test('a write during length recovery refreshes the removal slot, '
+          'history $history', () {
+        final values = [1, 2];
+        final backing = _RejectingRemovalList(values, changesSlot: true);
+        final s = ListSignal<int>([], trackPreviousValue: history)
+          ..value = backing;
+        addTearDown(s.dispose);
+        final seen = <List<int>>[];
+        final effect = Effect(() {
+          s.value;
+          seen.add(List.of(values));
+        });
+        addTearDown(effect.dispose);
+        _interruptResizeLengthSamples(
+          backing,
+          s,
+          afterWrites: () {
+            backing.onLength = () => s[0] = 9;
+          },
+        );
+
+        expect(() => s.removeAt(1), throwsA(same(backing.error)));
+        expect(seen, [
+          [1, 2],
+          [7, 2],
+          [8, 2],
+          [9, 2],
+          [9, 9],
+        ]);
+        expect(s.untrackedHasPreviousValue, isFalse);
+      });
+
+      for (final append in [false, true]) {
+        test('a recovered length check preserves a replacement during the '
+            'read, history $history, append $append', () {
+          final values = [1, 2];
+          final replacement = [4, 5];
+          final backing = _ReentrantList(values);
+          final s = ListSignal<int>([], trackPreviousValue: history)
+            ..value = backing;
+          addTearDown(s.dispose);
+          final seen = <List<int>>[];
+          final effect = Effect(() {
+            final current = s.value;
+            seen.add(List.of(identical(current, backing) ? values : current));
+          });
+          addTearDown(effect.dispose);
+          _interruptResizeLengthSamples(
+            backing,
+            s,
+            afterWrites: () {
+              if (append) return;
+              backing.onRead = (index) {
+                if (index != 1) return;
+                backing.onRead = null;
+                s[0] = 9;
+              };
+            },
+          );
+          void replaceOnLength() =>
+              backing.onLength = () => s.value = replacement;
+
+          if (append) {
+            backing.afterAdd = replaceOnLength;
+            s.add(3);
+          } else {
+            backing.afterRemoveAt = replaceOnLength;
+            expect(s.removeAt(1), 2);
+          }
+
+          expect(s.untrackedValue, same(replacement));
+          expect(seen, [
+            [1, 2],
+            [7, 2],
+            [8, 2],
+            if (!append) [9, 2],
+            replacement,
+          ]);
+          final previous = append ? [8, 2, 3] : [9];
+          expect(s.untrackedPreviousValue, history ? previous : null);
+        });
+      }
+    }
+
+    test(
+      'a slot read after two interrupted length samples preserves history',
+      () {
+        final backing = _ReentrantList([1, 2]);
+        final s = ListSignal<int>([])..value = backing;
+        addTearDown(s.dispose);
+        _interruptResizeLengthSamples(
+          backing,
+          s,
+          afterWrites: () {
+            backing.onRead = (index) {
+              if (index != 1) return;
+              backing.onRead = null;
+              s[0] = 9;
+            };
+          },
+        );
+
+        expect(s.removeAt(1), 2);
+
+        expect(s.untrackedValue, [9]);
+        expect(s.untrackedPreviousValue, [9, 2]);
+      },
+    );
+
+    test('length recovery preserves the error of a rejected removal', () {
+      final backing = _RejectingRemovalList([1, 2], changesSlot: false);
+      final s = ListSignal<int>([])..value = backing;
+      addTearDown(s.dispose);
+      _interruptResizeLengthSamples(
+        backing,
+        s,
+        afterWrites: () {
+          backing.onLength = () => throw StateError('length unavailable');
+        },
+      );
+
+      expect(() => s.removeAt(1), throwsA(same(backing.error)));
+      expect(s.untrackedPreviousValue, [7, 2]);
+    });
+
+    test(
+      'a failed supplemental length read preserves a recovered snapshot',
+      () {
+        final values = [1, 2];
+        final backing = _SnapshotLengthList(values);
+        final s = ListSignal<int>([])..value = backing;
+        addTearDown(s.dispose);
+        final seen = <List<int>>[];
+        final effect = Effect(() {
+          s.value;
+          seen.add(List.of(values));
+        });
+        addTearDown(effect.dispose);
+        backing.onSnapshotLength = () {
+          s[0] = 7;
+          backing.onLength = () {
+            s[0] = 8;
+            backing.onSnapshotLength = () =>
+                throw StateError('length unavailable');
+          };
+        };
+
+        s.add(3);
+
+        expect(seen.last, [8, 2, 3]);
+        expect(s.untrackedPreviousValue, [8, 2]);
+      },
+    );
+
+    test('length recovery does not report regenerated slots on rejection', () {
+      final backing = _RegeneratingRemovalList();
+      final s = ListSignal<_Same>([])..value = backing;
+      addTearDown(s.dispose);
+      final seen = <int>[];
+      final effect = Effect(() => seen.add(s.value[0].order));
+      addTearDown(effect.dispose);
+      backing.onRead = () {
+        backing
+          ..onRead = null
+          ..onLength = () {
+            s[0] = _Same(7);
+            backing.onLength = () => s[0] = _Same(8);
+          };
+      };
+
+      expect(() => s.removeAt(1), throwsUnsupportedError);
+
+      expect(seen, [1, 7, 8]);
+      expect(s.untrackedPreviousValue?.first.order, 7);
+    });
 
     test('a resize during the slot sample does not notify twice', () {
       final backing = _RejectingRemovalList([1, 2], changesSlot: false);
@@ -2493,28 +2802,89 @@ void main() {
 
   group('ListSignal', () {
     for (final history in [false, true]) {
-      test('resize length sampling does not track incidental signal reads, '
+      for (final retry in [false, true]) {
+        test('resize length sampling does not track incidental signal reads, '
+            'history $history, retry $retry', () {
+          final dependency = Signal(0);
+          addTearDown(dependency.dispose);
+          var lengthReads = 0;
+          final values = [1, 2];
+          final backing = _SnapshotLengthList(values);
+          final list = ListSignal<int>([], trackPreviousValue: history)
+            ..value = backing;
+          addTearDown(list.dispose);
+          void observeLength() {
+            lengthReads++;
+            dependency.value;
+          }
+
+          backing.onSnapshotLength = retry
+              ? () {
+                  list[0] = 7;
+                  backing.onLength = observeLength;
+                }
+              : observeLength;
+          final effect = Effect(() => list.add(3));
+          addTearDown(effect.dispose);
+          expect(lengthReads, 1);
+
+          dependency.value = 1;
+
+          expect(values, [if (retry) 7 else 1, 2, 3]);
+          expect(lengthReads, 1);
+        });
+      }
+
+      test('resize length sampling after a slot read does not track, '
           'history $history', () {
         final dependency = Signal(0);
         addTearDown(dependency.dispose);
         var lengthReads = 0;
-        final values = [1, 2];
-        final backing = _SnapshotLengthList(values, () {
-          lengthReads++;
-          dependency.value;
-        });
+        final values = [1, 2, 3];
+        final backing = _ReentrantList(values);
         final list = ListSignal<int>([], trackPreviousValue: history)
           ..value = backing;
         addTearDown(list.dispose);
+        var writes = 0;
+        backing.onRead = (index) {
+          if (index != 1) return;
+          list[0] = 7 + writes++;
+          if (writes != 3) return;
+          backing
+            ..onRead = null
+            ..onLength = () {
+              lengthReads++;
+              dependency.value;
+            };
+        };
 
-        final effect = Effect(() => list.add(3));
+        final effect = Effect(() => list.removeAt(1));
         addTearDown(effect.dispose);
         expect(lengthReads, 1);
 
         dependency.value = 1;
 
-        expect(values, [1, 2, 3]);
+        expect(values, [9, 3]);
         expect(lengthReads, 1);
+      });
+
+      test('resize length comparison after recovery does not track, '
+          'history $history', () {
+        final dependency = Signal(0);
+        addTearDown(dependency.dispose);
+        final values = [1, 2];
+        final backing = _ReentrantList(values);
+        final s = ListSignal<int>([], trackPreviousValue: history)
+          ..value = backing;
+        addTearDown(s.dispose);
+        _interruptResizeLengthSamples(backing, s);
+        backing.afterAdd = () => backing.onLength = () => dependency.value;
+
+        final effect = Effect(() => s.add(3));
+        addTearDown(effect.dispose);
+        dependency.value = 1;
+
+        expect(values, [8, 2, 3]);
       });
     }
 
