@@ -125,7 +125,9 @@ SolidartConfig.trackPreviousValue = false;
 
 Some point writes on collection signals save only the information needed to rebuild the previous value. The first history read can then visit all entries to build that value. `toString()` summarizes a large previous collection and can leave a large lazy snapshot pending.
 
-For `ListSignal<T>`, point resizes use bounded checks for native backings with matching type arguments and for growable numeric lists assigned to a wider signal. Other backings may require an element comparison to detect partial writes. The constructor uses `values.toList()`, which may preserve an element type narrower than `T`.
+For `ListSignal<T>`, point resizes use bounded checks for native backings with matching type arguments and for common widened native lists, such as a `List<String>` assigned to a `ListSignal<String?>`. Other backings may require an element comparison to detect partial writes. The constructor uses `values.toList()`, which may preserve an element type narrower than `T`.
+
+With history on, appending to an externally cast list may scan the whole list. The SDK uses the same cast view for native and custom lists. If the signal can own a separate list, `ListSignal<String>(jsonList.cast<String>())` copies the entries once and allows bounded appends. Assigning `signal.value = jsonList.cast<String>()` keeps the list shared.
 
 For `fillRange`, SDK `UnmodifiableListView<T>` backings with matching element types take a path that reads no elements. Subclasses and views with narrower element types use the element comparison path. Reads that create a new object each time can report a change on that path even when a write throws.
 

@@ -625,6 +625,17 @@ mixin _CollectionSignal<C extends Object> on Signal<C> {
     super._setPreviousValue(value);
   }
 
+  void _setRestoredPreviousValue(C? previous) {
+    if (previous != null) {
+      _setPreviousValue(previous);
+    } else if (trackPreviousValue) {
+      _storedPreviousValue = null;
+      _hasPreviousValue = false;
+      _pendingUndo = null;
+      _pendingPreviousLength = null;
+    }
+  }
+
   /// The collection that the current [_mutate] is changing.
   C? _mutating;
 
@@ -633,9 +644,18 @@ mixin _CollectionSignal<C extends Object> on Signal<C> {
   C? _mutatingPrevious;
 
   /// The state of [_mutating] when an assignment restored it.
-  ({C snapshot, bool mayCoalesce})? _restoration;
+  ({C? previous, bool Function(C) differs, bool mayCoalesce})? _restoration;
 
   bool Function(C, C)? get _restoredContentsDiffer => null;
+
+  ({C? previous, bool Function(C) differs})? _captureRestoredContents(
+    C collection,
+  ) {
+    final differs = _restoredContentsDiffer;
+    if (differs == null) return null;
+    final snapshot = _copyPrevious(collection);
+    return (previous: snapshot, differs: (value) => differs(value, snapshot));
+  }
 
   /// Restores the contents before the current point write.
   C Function(C)? _mutatingUndo;
@@ -696,25 +716,30 @@ mixin _CollectionSignal<C extends Object> on Signal<C> {
     if (trackPreviousValue) {
       // An outer [_mutate] may already have changed the outgoing
       // collection, and may still change it. So use its copy from before.
-      _setPreviousValue(
-        identical(old, _mutating)
-            ? _restoration?.snapshot ?? _mutatingPrevious ?? _copyPrevious(old)
-            : old,
-      );
+      final mutating = identical(old, _mutating);
+      final restoration = mutating ? _restoration : null;
+      if (restoration != null) {
+        _setRestoredPreviousValue(restoration.previous);
+      } else {
+        _setPreviousValue(
+          mutating ? _mutatingPrevious ?? _copyPrevious(old) : old,
+        );
+      }
     }
-    if (identical(newValue, _mutating) &&
-        !identical(newValue, old) &&
-        _restoredContentsDiffer != null) {
+    if (identical(newValue, _mutating) && !identical(newValue, old)) {
       _restoration = null;
       try {
-        final snapshot = untracked(() => _copyPrevious(newValue));
-        final signal = _internalSignal;
-        _restoration = (
-          snapshot: snapshot,
-          mayCoalesce:
-              !signal.forceDirty &&
-              identical(signal.currentValue.safeUnwrap(), newValue),
-        );
+        final contents = untracked(() => _captureRestoredContents(newValue));
+        if (contents != null) {
+          final signal = _internalSignal;
+          _restoration = (
+            previous: contents.previous,
+            differs: contents.differs,
+            mayCoalesce:
+                !signal.forceDirty &&
+                identical(signal.currentValue.safeUnwrap(), newValue),
+          );
+        }
       } on Object {
         // An unreadable cast view can still be restored.
       }
@@ -736,7 +761,7 @@ mixin _CollectionSignal<C extends Object> on Signal<C> {
   /// A [_mutate] inside [mutation] on the same collection does not notify:
   /// this one notifies once for both. If [mutation] assigns a new
   /// collection, the assignment notifies. A later change to the replacement
-  /// can notify separately. A restored list compares from the point at
+  /// can notify separately. A restored backing compares from the point at
   /// which the assignment restored it.
   ///
   /// [copyPrevious] can return null when the original value cannot be copied.
@@ -794,7 +819,9 @@ mixin _CollectionSignal<C extends Object> on Signal<C> {
         ? null
         : () => bulkVersion(length);
     var previous = !nested && trackPreviousValue && undo == null
-        ? (copyPrevious ?? _copyPrevious)(collection)
+        ? copyPrevious == null
+              ? _copyPrevious(collection)
+              : copyPrevious(collection)
         : null;
     final check = slotChanged ?? bulkCheck?.call(collection, previous);
     final outerChanged = _nestedChanged;
@@ -856,9 +883,7 @@ mixin _CollectionSignal<C extends Object> on Signal<C> {
       if (!nested) replacementChange = _changedReplacement(collection);
       if (!identical(_untrackedValue, collection)) return;
       if (restoration != null) {
-        changedAfterRestore = untracked(
-          () => _restoredContentsDiffer!(collection, restoration.snapshot),
-        );
+        changedAfterRestore = untracked(() => restoration.differs(collection));
         if (!identical(_untrackedValue, collection)) return;
         if (changedAfterRestore || !restoration.mayCoalesce) {
           changed = changedAfterRestore;
@@ -901,7 +926,7 @@ mixin _CollectionSignal<C extends Object> on Signal<C> {
       if (replacementChange case final replacement?) {
         if (replacement.previous case final before?) _setPreviousValue(before);
       } else if (restoration != null) {
-        _setPreviousValue(restoration.snapshot);
+        _setRestoredPreviousValue(restoration.previous);
       } else if (previous != null) {
         _setPreviousValue(previous);
       } else if (trackPreviousValue && (undo != null || copyPrevious != null)) {

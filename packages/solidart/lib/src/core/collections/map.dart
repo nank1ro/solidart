@@ -134,6 +134,7 @@ class MapSignal<K, V> extends Signal<Map<K, V>>
     final old = _untrackedValue;
     final signal = _internalSignal;
     final committed = signal.currentValue;
+    _defaultBacking = null;
     if (baseline == null ||
         !identical(old, _mutating) ||
         !identical(old, committed.safeUnwrap())) {
@@ -191,6 +192,24 @@ class MapSignal<K, V> extends Signal<Map<K, V>>
     }
   }
 
+  bool _replacementContentsDiffer(Map<K, V> map, Object before) {
+    if (before is Map<K, V>) {
+      return before.length != map.length ||
+          _replacementEntriesChanged(map, before);
+    }
+    final entries = before as List<({K key, Object? value})>;
+    if (entries.length != map.length) return true;
+    var i = 0;
+    for (final key in map.keys) {
+      final entry = entries[i++];
+      if (!identical(entry.key, key) ||
+          !identical(entry.value, _readValue(map, key))) {
+        return true;
+      }
+    }
+    return i != entries.length;
+  }
+
   @override
   ({Map<K, V>? previous})? _changedReplacement(Map<K, V> collection) {
     final replacement = _mutationReplacement;
@@ -205,24 +224,9 @@ class MapSignal<K, V> extends Signal<Map<K, V>>
     }
     final before = replacement.before;
     try {
-      final changed = untracked(() {
-        final map = replacement.map;
-        if (before is Map<K, V>) {
-          return before.length != map.length ||
-              _replacementEntriesChanged(map, before);
-        }
-        final entries = before as List<({K key, Object? value})>;
-        if (entries.length != map.length) return true;
-        var i = 0;
-        for (final key in map.keys) {
-          final entry = entries[i++];
-          if (!identical(entry.key, key) ||
-              !identical(entry.value, _readValue(map, key))) {
-            return true;
-          }
-        }
-        return i != entries.length;
-      });
+      final changed = untracked(
+        () => _replacementContentsDiffer(replacement.map, before),
+      );
       if (!changed || !identical(replacement.map, _untrackedValue)) return null;
     } on Object {
       return null;
@@ -275,6 +279,17 @@ class MapSignal<K, V> extends Signal<Map<K, V>>
   late final Type _defaultMapType = <K, V>{}.runtimeType;
   late final bool _hasValueKeys = _hasValueKeyType<K>();
   late final Type _unmodifiableMapType = Map<K, V>.unmodifiable({}).runtimeType;
+  bool? _defaultBacking;
+
+  bool _isDefaultBacking(Map<K, V> map) {
+    final current = identical(map, _untrackedValue);
+    final cached = _defaultBacking;
+    if (current && cached != null) return cached;
+    final result =
+        map is LinkedHashMap<K, V> && map.runtimeType == _defaultMapType;
+    if (current) _defaultBacking = result;
+    return result;
+  }
 
   bool _hasNativeUnmodifiableType(Map<K, V> map) {
     final type = _unmodifiableMapType;
@@ -324,8 +339,7 @@ class MapSignal<K, V> extends Signal<Map<K, V>>
         slotChanged: () => written || !identical(old, _readValue(map, key)),
       );
     }
-    final defaultMap =
-        map is LinkedHashMap<K, V> && map.runtimeType == _defaultMapType;
+    final defaultMap = _isDefaultBacking(map);
     final lazyMap = trackPreviousValue && defaultMap;
     final rewindable = _canRewindSlot(map, key);
     final sameValue = identical(old, value);
@@ -584,11 +598,8 @@ class MapSignal<K, V> extends Signal<Map<K, V>>
   @override
   void addAll(Map<K, V> other) {
     final backing = _untrackedValue;
-    // These SDK map types expose their length and keys without running
-    // source callbacks. A view can run code or yield different keys on replay.
-    final inputLength = _isNativeMap(other) || _hasNativeUnmodifiableType(other)
-        ? other.length
-        : null;
+    final input = _stableAddAllInput(other, backing);
+    final inputLength = input?.length;
     if (inputLength == 0) return backing.addAll(other);
 
     // Forward the original map so the backing can use its fast copy.
@@ -599,16 +610,16 @@ class MapSignal<K, V> extends Signal<Map<K, V>>
     if (trackPreviousValue &&
         inputLength == 1 &&
         backing.runtimeType == _defaultMapType &&
-        other.runtimeType == _defaultMapType &&
+        input.runtimeType == _defaultMapType &&
         _hasValueKeys) {
-      final MapEntry(:key, :value) = other.entries.first;
+      final MapEntry(:key, :value) = input!.entries.first;
       if (identical(backing[key], value) &&
           (value != null || backing.containsKey(key))) {
         return write(backing);
       }
     }
     if (inputLength != null && inputLength <= length) {
-      return _writeKeys(backing, other.keys.toList(growable: false), write);
+      return _writeKeys(backing, input!.keys.toList(growable: false), write);
     }
     _mutate(
       write,
@@ -617,6 +628,37 @@ class MapSignal<K, V> extends Signal<Map<K, V>>
           _bulkChangeCheck(map, previous, allowWiderTypes: true),
       copyPrevious: _copyAddAllPrevious,
     );
+  }
+
+  // Inspect the actual implementation without invoking a subclass getter.
+  bool get _hasDefaultTraversal => super.runtimeType == MapSignal<K, V>;
+
+  Map<K, V>? _stableAddAllInput(Map<K, V> other, Map<K, V> backing) {
+    if (other is! MapSignal<K, V>) {
+      // SDK maps expose keys and length without running source callbacks.
+      return _isNativeMap(other) || _hasNativeUnmodifiableType(other)
+          ? other
+          : null;
+    }
+    if (!_hasValueKeys ||
+        !_isDefaultBacking(backing) ||
+        !other._hasDefaultTraversal ||
+        other._replacementBaseline != null) {
+      return null;
+    }
+    final node = other._internalSignal;
+    final source = other._untrackedValue;
+    // Reading a pending replacement can run the input's comparator. A
+    // forced point update commits without calling it.
+    if (!identical(node.currentValue.safeUnwrap(), source) ||
+        !identical(node.pendingValue.safeUnwrap(), source) ||
+        (!node.forceDirty &&
+            (node.flags & alien_system.ReactiveFlags.dirty) !=
+                alien_system.ReactiveFlags.none) ||
+        !other._isDefaultBacking(source)) {
+      return null;
+    }
+    return source;
   }
 
   /// Look up the value of [key], or add a new entry if it isn't there.
@@ -909,6 +951,19 @@ class MapSignal<K, V> extends Signal<Map<K, V>>
     }
   }
 
+  Iterable<Object?> _readRestoredSlots(Iterable<Object?> slots) sync* {
+    final iterator = slots.iterator;
+    while (iterator.moveNext()) {
+      try {
+        yield iterator.current;
+        // ignore: avoid_catching_errors
+      } on TypeError {
+        // SDK cast iterators can fail on current while still advancing.
+        yield _unreadable;
+      }
+    }
+  }
+
   /// Runs [write], which can change only the slots for [keys].
   R _writeKeys<R>(Map<K, V> map, List<K> keys, R Function(Map<K, V>) write) {
     final before = List<Object?>.filled(keys.length, null);
@@ -933,6 +988,47 @@ class MapSignal<K, V> extends Signal<Map<K, V>>
 
   @override
   Map<K, V> _copyPrevious(Map<K, V> map) => Map<K, V>.of(map);
+
+  @override
+  bool Function(Map<K, V>, Map<K, V>) get _restoredContentsDiffer =>
+      _replacementContentsDiffer;
+
+  @override
+  ({Map<K, V>? previous, bool Function(Map<K, V>) differs})?
+  _captureRestoredContents(Map<K, V> collection) {
+    if (_isDefaultBacking(collection)) {
+      return super._captureRestoredContents(collection);
+    }
+    final replacement = _snapshotReplacement(collection);
+    if (replacement == null) {
+      // An SDK cast can make even the keys unreadable in the public map.
+      final entries = _widerMapEntries(collection) ?? collection;
+      final keys = _readRestoredSlots(entries.keys).toList(growable: false);
+      final values = _readRestoredSlots(entries.values).toList(growable: false);
+      const equality = IterableEquality<Object?>(IdentityEquality());
+      return (
+        previous: null,
+        differs: (_) =>
+            !equality.equals(keys, _readRestoredSlots(entries.keys)) ||
+            !equality.equals(values, _readRestoredSlots(entries.values)),
+      );
+    }
+    final before = replacement.before;
+    Map<K, V>? previous;
+    if (trackPreviousValue && before is Map<K, V>) {
+      previous = before;
+      try {
+        final copy = _copyPrevious(before);
+        if (copy.length == before.length) previous = copy;
+      } on Object {
+        // The identity copy still holds history for keys that throw on hash.
+      }
+    }
+    return (
+      previous: previous,
+      differs: (map) => _replacementContentsDiffer(map, before),
+    );
+  }
 
   // A cast may be replaced while the signal stays alive.
   final WeakReference<Map<K, V>>? _nativeCastView;

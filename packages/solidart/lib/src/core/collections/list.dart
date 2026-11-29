@@ -97,11 +97,16 @@ class ListSignal<E> extends Signal<List<E>>
   @override
   set length(int newLength) {
     final list = _untrackedValue;
-    if (newLength == list.length) {
+    final oldLength = list.length;
+    if (newLength == oldLength) {
       list.length = newLength;
       return;
     }
-    _resize((list) => list.length = newLength);
+    _resize(
+      (list) => list.length = newLength,
+      mayRemove: newLength < oldLength,
+      skipCastReads: true,
+    );
   }
 
   /// Returns the [index]th element.
@@ -469,7 +474,7 @@ class ListSignal<E> extends Signal<List<E>>
   /// ```
   @override
   void clear() {
-    _resize((list) => list.clear());
+    _resize((list) => list.clear(), mayRemove: true, skipCastReads: true);
   }
 
   /// Overwrites a range of elements with [fillValue].
@@ -616,7 +621,7 @@ class ListSignal<E> extends Signal<List<E>>
   /// ```
   @override
   bool remove(Object? element) {
-    return _resize((list) => list.remove(element));
+    return _resize((list) => list.remove(element), mayRemove: true);
   }
 
   /// Removes the object at position [index] from this list.
@@ -676,7 +681,7 @@ class ListSignal<E> extends Signal<List<E>>
   @override
   void removeRange(int start, int end) {
     if (start == end) return _untrackedValue.removeRange(start, end);
-    _resize((list) => list.removeRange(start, end));
+    _resize((list) => list.removeRange(start, end), mayRemove: true);
   }
 
   /// Removes all objects from this list that satisfy [test].
@@ -690,7 +695,7 @@ class ListSignal<E> extends Signal<List<E>>
   /// The list must be growable.
   @override
   void removeWhere(bool Function(E element) test) {
-    _resize((list) => list.removeWhere(test));
+    _resize((list) => list.removeWhere(test), mayRemove: true);
   }
 
   /// Replaces a range of elements with the elements of [replacements].
@@ -724,24 +729,31 @@ class ListSignal<E> extends Signal<List<E>>
   /// [setRange] instead.
   @override
   void replaceRange(int start, int end, Iterable<E> replacements) {
+    void write(List<E> list) => list.replaceRange(start, end, replacements);
     if (_isEmptyCollection(replacements)) {
-      if (start == end) {
-        return _untrackedValue.replaceRange(start, end, replacements);
+      if (start == end) return write(_untrackedValue);
+      return _resize(write, mayRemove: true);
+    }
+    if (replacements is List || replacements is Set) {
+      if (replacements.length != end - start) {
+        final list = _untrackedValue;
+        if (!trackPreviousValue &&
+            _backingOf(list) == _ListBacking.plain &&
+            (list.runtimeType != _defaultListType ||
+                replacements is! List<E> ||
+                !_hasStableLength(replacements))) {
+          // A fallible read or write can replace slots before resizing.
+          return _writeRange(start, end, write, resizes: true);
+        }
+        return _resize(write, mayRemove: true);
       }
-      // It only removes, so the length tells whether it changed the list.
-      return _resize((list) => list.replaceRange(start, end, replacements));
+    } else if (!trackPreviousValue) {
+      final list = _untrackedValue;
+      if (_backingOf(list) == _ListBacking.opaque) {
+        return _opaqueResize(list, write);
+      }
     }
-    if ((replacements is List || replacements is Set) &&
-        replacements.length != end - start) {
-      // A success always changes the length, so it tells the change.
-      return _resize((list) => list.replaceRange(start, end, replacements));
-    }
-    _writeRange(
-      start,
-      end,
-      (list) => list.replaceRange(start, end, replacements),
-      resizes: true,
-    );
+    _writeRange(start, end, write, resizes: true);
   }
 
   /// Removes all objects from this list that fail to satisfy [test].
@@ -755,7 +767,7 @@ class ListSignal<E> extends Signal<List<E>>
   /// The list must be growable.
   @override
   void retainWhere(bool Function(E element) test) {
-    _resize((list) => list.retainWhere(test));
+    _resize((list) => list.retainWhere(test), mayRemove: true);
   }
 
   /// Overwrites elements with the objects of [iterable].
@@ -918,11 +930,24 @@ class ListSignal<E> extends Signal<List<E>>
     );
   }
 
-  R _resize<R>(R Function(List<E>) write) {
+  R _resize<R>(
+    R Function(List<E>) write, {
+    bool mayRemove = false,
+    bool skipCastReads = false,
+  }) {
     final list = _untrackedValue;
+    final nested = identical(list, _mutating);
+    if (mayRemove &&
+        !trackPreviousValue &&
+        !nested &&
+        _needsResizeSnapshot(list, skipCastReads: skipCastReads)) {
+      // A custom list can move slots before its length setter rejects a
+      // removal. Without history, take a snapshot for the failure check.
+      return _opaqueResize(list, write, checkOnSuccess: false);
+    }
     // Without an enclosing copy, a nested resize checks its own changes.
     final needsCheck =
-        identical(list, _mutating) &&
+        nested &&
         _mutatingPrevious == null &&
         _backingOf(list) == _ListBacking.opaque;
     final changed = needsCheck
@@ -945,25 +970,25 @@ class ListSignal<E> extends Signal<List<E>>
     int? removalIndex,
     bool removesLast = false,
   }) {
-    if (_backingOf(list) != _ListBacking.opaque ||
-        (!trackPreviousValue && _castListTypes.contains(list.runtimeType))) {
+    if (!_needsResizeSnapshot(list)) {
       return _mutate(write, backing: list, undo: undo);
     }
-    return _opaquePointResize(
+    return _opaqueResize(
       list,
       write,
-      savePreviousOnNestedWrite,
+      savePreviousOnNestedWrite: savePreviousOnNestedWrite,
       removalIndex: removalIndex,
       removesLast: removesLast,
     );
   }
 
-  R _opaquePointResize<R>(
+  R _opaqueResize<R>(
     List<E> list,
-    R Function(List<E>) write,
-    bool savePreviousOnNestedWrite, {
-    required int? removalIndex,
-    required bool removesLast,
+    R Function(List<E>) write, {
+    bool savePreviousOnNestedWrite = false,
+    int? removalIndex,
+    bool removesLast = false,
+    bool checkOnSuccess = true,
   }) {
     if (identical(_mutating, list) && _mutatingPrevious != null) {
       // The enclosing mutation checks its copy against the final contents.
@@ -1032,18 +1057,19 @@ class ListSignal<E> extends Signal<List<E>>
         });
       }
     }
+    final check = stable
+        ? () => untracked(
+            () => _rangeChanged(list, 0, before.length, before, 0),
+          )
+        : null;
     return _mutate(
       write,
       backing: list,
       initialLength: (value: length),
       undo: restore,
       copyPrevious: restore == null ? (_) => null : null,
-      slotChanged: stable
-          ? () => untracked(
-              () => _rangeChanged(list, 0, before.length, before, 0),
-            )
-          : null,
-      failedSlotChanged: failedSlotChanged,
+      slotChanged: checkOnSuccess ? check : null,
+      failedSlotChanged: failedSlotChanged ?? (checkOnSuccess ? null : check),
       undoDuringWrite: restore,
       copyPreviousOnNestedWrite: savePreviousOnNestedWrite ? restore : null,
     );
@@ -1073,15 +1099,36 @@ class ListSignal<E> extends Signal<List<E>>
   late final Type _unmodifiableListType = List<E>.unmodifiable(const [])
       .runtimeType;
 
-  // Exact SDK types keep custom lists on the snapshot path.
-  static final _nativeNumericListTypes = <Type>{
-    <int>[].runtimeType,
-    <int?>[].runtimeType,
-    <double>[].runtimeType,
-    <double?>[].runtimeType,
-    <num>[].runtimeType,
-    <num?>[].runtimeType,
-  };
+  // Exact SDK types keep custom lists on the snapshot path. A native list
+  // can also have a narrower element type than the signal.
+  static final Map<Type, _ListBacking> _nativeListTypes =
+      _buildNativeListTypes();
+
+  static Map<Type, _ListBacking> _buildNativeListTypes() {
+    final types = <Type, _ListBacking>{};
+    void addTypes<T>() {
+      types
+        ..[List<T>.unmodifiable(const []).runtimeType] =
+            _ListBacking.unmodifiable
+        ..[List<T?>.unmodifiable(const []).runtimeType] =
+            _ListBacking.unmodifiable
+        // On some backends the native types are the same. Prefer plain there.
+        ..[List<T>.empty().runtimeType] = _ListBacking.plain
+        ..[List<T?>.empty().runtimeType] = _ListBacking.plain
+        ..[<T>[].runtimeType] = _ListBacking.plain
+        ..[<T?>[].runtimeType] = _ListBacking.plain;
+    }
+
+    addTypes<bool>();
+    addTypes<double>();
+    addTypes<dynamic>();
+    addTypes<int>();
+    addTypes<Never>();
+    addTypes<num>();
+    addTypes<Object>();
+    addTypes<String>();
+    return types;
+  }
 
   // Keep length-only resizes for SDK casts from broad element types when
   // history is off. The view can contain elements that fail a cast on read.
@@ -1093,11 +1140,18 @@ class ListSignal<E> extends Signal<List<E>>
     List.castFrom<num?, E>(const []).runtimeType,
   };
 
+  bool _needsResizeSnapshot(List<E> list, {bool skipCastReads = true}) =>
+      _backingOf(list) == _ListBacking.opaque &&
+      (!skipCastReads ||
+          trackPreviousValue ||
+          !_castListTypes.contains(list.runtimeType));
+
   bool _hasStableLength(List<E> list) {
     final type = list.runtimeType;
     return type == _defaultListType ||
         type == _fixedListType ||
         type == _unmodifiableListType ||
+        _nativeListTypes.containsKey(type) ||
         list is TypedData;
   }
 
@@ -1128,15 +1182,13 @@ class ListSignal<E> extends Signal<List<E>>
     }
     final type = list.runtimeType;
     // Some backends use the same runtime type for all native lists.
-    if (type == _defaultListType ||
-        type == _fixedListType ||
-        _nativeNumericListTypes.contains(type)) {
+    if (type == _defaultListType || type == _fixedListType) {
       return _ListBacking.plain;
     }
     if (type == _unmodifiableListType || type == UnmodifiableListView<E>) {
       return _ListBacking.unmodifiable;
     }
-    return _ListBacking.opaque;
+    return _nativeListTypes[type] ?? _ListBacking.opaque;
   }
 
   /// [list] with [element] back at [index]. It is built at its final length:

@@ -154,6 +154,18 @@ class _CountedCastSource extends DelegatingList<Object> {
   }
 }
 
+class _PartialCastAppend extends DelegatingList<dynamic> {
+  _PartialCastAppend(super.base);
+
+  final error = UnsupportedError('append rejected after a slot write');
+
+  @override
+  void add(dynamic value) {
+    this[0] = value;
+    throw error;
+  }
+}
+
 class _CountingMap extends DelegatingMap<int, int> {
   _CountingMap([int entryCount = 100])
     : super({for (var i = 0; i < entryCount; i++) i: i});
@@ -287,6 +299,18 @@ class _FixedLengthList extends ListBase<int> {
 
   @override
   void operator []=(int index, int value) => _elements[index] = value;
+}
+
+class _PartialLengthList extends _FixedLengthList {
+  _PartialLengthList(super._elements);
+
+  final error = UnsupportedError('length change rejected after a slot write');
+
+  @override
+  set length(int newLength) {
+    this[0] = newLength;
+    throw error;
+  }
 }
 
 class _LengthChangingList extends DelegatingList<int> {
@@ -502,7 +526,8 @@ void main() {
       'addAll': (list) => list.addAll([1, 2]),
     };
     for (final MapEntry(key: name, value: write) in listWrites.entries) {
-      test('list $name adds no reads', () {
+      final snapshotReads = name == 'removeWhere' ? 100 : 0;
+      test('custom list $name adds $snapshotReads reads', () {
         final reference = _CountingList(100);
         write(reference);
         final backing = _CountingList(100);
@@ -510,7 +535,7 @@ void main() {
           ..value = backing;
         addTearDown(s.dispose);
         write(s);
-        expect(backing.reads, reference.reads);
+        expect(backing.reads, reference.reads + snapshotReads);
       });
     }
 
@@ -2307,6 +2332,44 @@ void main() {
   });
 
   group('point mutation cost', () {
+    for (final (name, write, after)
+        in <(String, void Function(ListSignal<String?>), List<String>)>[
+          ('add', (s) => s.add('c'), ['edited', 'b', 'c']),
+          ('insert', (s) => s.insert(1, 'c'), ['edited', 'c', 'b']),
+          ('removeAt', (s) => s.removeAt(1), ['edited']),
+          ('removeLast', (s) => s.removeLast(), ['edited']),
+        ]) {
+      test('$name on a widened native string list keeps history lazy', () {
+        final backing = <String>['a', 'b'];
+        final s = ListSignal<String?>([])..value = backing;
+        addTearDown(s.dispose);
+
+        write(s);
+        backing[0] = 'edited';
+
+        expect(s.untrackedValue, same(backing));
+        expect(backing, after);
+        expect(s.untrackedPreviousValue, ['edited', 'b']);
+      });
+    }
+
+    test('setAll with a narrower native input checks only its range', () {
+      final backing = _CountingList(100);
+      final s = ListSignal<num>([], trackPreviousValue: false)..value = backing;
+      addTearDown(s.dispose);
+      var calls = 0;
+      addTearDown(s.observe((_, _) => calls++));
+
+      for (final value in [1, 1]) {
+        backing.reads = 0;
+        s.setAll(0, <int>[value]);
+        expect(backing.reads, lessThanOrEqualTo(2));
+      }
+
+      expect(backing[0], 1);
+      expect(calls, 1);
+    });
+
     test('list slot write without history reads only the slot', () {
       final backing = _CountingList(100);
       final list = ListSignal<int>([], trackPreviousValue: false)
@@ -3633,6 +3696,138 @@ void main() {
         expect(w.effectReruns, 1);
       },
     );
+
+    final removeWithoutHistory = <String, void Function(ListSignal<int>)>{
+      'remove': (s) => s.remove(1),
+      'removeRange': (s) => s.removeRange(0, 1),
+      'removeWhere': (s) => s.removeWhere((x) => x == 1),
+      'retainWhere': (s) => s.retainWhere((x) => x != 1),
+      'replaceRange': (s) => s.replaceRange(0, 1, const []),
+    };
+    for (final MapEntry(key: name, value: mutate)
+        in removeWithoutHistory.entries) {
+      test('$name reports a failed shift without history', () {
+        final s = ListSignal<int>([], trackPreviousValue: false)
+          ..value = _FixedLengthList([1, 2, 3]);
+        final w = watch(s);
+        expect(() => mutate(s), throwsUnsupportedError);
+        expect(s.untrackedValue, [2, 3, 3]);
+        expect(w.calls, [
+          [
+            null,
+            [2, 3, 3],
+          ],
+        ]);
+        expect(w.effectReruns, 1);
+      });
+
+      test('$name skips an unchanged failed shift without history', () {
+        final s = ListSignal<int>([], trackPreviousValue: false)
+          ..value = _FixedLengthList([1, 1, 1]);
+        final w = watch(s);
+        expect(() => mutate(s), throwsUnsupportedError);
+        expect(w.calls, isEmpty);
+        expect(w.effectReruns, 0);
+      });
+    }
+
+    test('a failed lazy replaceRange reports a shift outside its range', () {
+      final s = ListSignal<int>([], trackPreviousValue: false)
+        ..value = _FixedLengthList([1, 1, 3]);
+      final w = watch(s);
+
+      expect(
+        () => s.replaceRange(0, 1, const Iterable<int>.empty()),
+        throwsUnsupportedError,
+      );
+
+      expect(s.untrackedValue, [1, 3, 3]);
+      expect(w.effectReruns, 1);
+    });
+
+    test('a failed removeRange through a cast list reports a shift', () {
+      final backing = _FixedLengthList([1, 2, 3]);
+      final s = ListSignal<int>([], trackPreviousValue: false)
+        ..value = List.castFrom<Object?, int>(backing);
+      final w = watch(s);
+
+      expect(() => s.removeRange(0, 1), throwsUnsupportedError);
+
+      expect(s.untrackedValue, [2, 3, 3]);
+      expect(w.effectReruns, 1);
+    });
+
+    test('a native list reports a partial replacement from a failing cast', () {
+      final s = ListSignal([1, 2, 3], trackPreviousValue: false);
+      final w = watch(s);
+      final input = <Object>[7, 'unreadable'].cast<int>();
+
+      expect(() => s.replaceRange(0, 3, input), throwsA(isA<TypeError>()));
+
+      expect(s.untrackedValue, [7, 2, 3]);
+      expect(w.effectReruns, 1);
+    });
+
+    test('a failed whole-list replaceRange reports its written prefix', () {
+      final s = ListSignal<int>([], trackPreviousValue: false)
+        ..value = _FixedLengthList([1, 2, 3]);
+      final w = watch(s);
+
+      expect(() => s.replaceRange(0, 3, const [7]), throwsUnsupportedError);
+
+      expect(s.untrackedValue, [7, 2, 3]);
+      expect(w.effectReruns, 1);
+    });
+
+    test('a caught lazy replaceRange failure notifies through its setter', () {
+      final s = ListSignal<int>([], trackPreviousValue: false)
+        ..value = _FixedLengthList([1, 1, 3, 7]);
+      final w = watch(s);
+
+      Iterable<int> input() sync* {
+        expect(
+          () => s.replaceRange(0, 1, const Iterable<int>.empty()),
+          throwsUnsupportedError,
+        );
+        yield 7;
+      }
+
+      s.setRange(3, 4, input());
+
+      expect(s.untrackedValue, [1, 3, 7, 7]);
+      expect(w.effectReruns, 1);
+    });
+
+    for (final clear in [false, true]) {
+      test('a partial length reduction preserves its error, clear $clear', () {
+        final backing = _PartialLengthList([1, 2, 3]);
+        final s = ListSignal<int>([], trackPreviousValue: false)
+          ..value = backing;
+        final w = watch(s);
+
+        final newLength = clear ? 0 : 2;
+        final reduce = clear ? s.clear : () => s.length = newLength;
+        expect(reduce, throwsA(same(backing.error)));
+
+        expect(s.untrackedValue, [newLength, 2, 3]);
+        expect(w.effectReruns, 1);
+      });
+    }
+
+    test('an SDK list cast can overwrite a slot before a rejected append', () {
+      final raw = <dynamic>['a', 'b'];
+      final source = _PartialCastAppend(raw);
+      final view = List.castFrom<dynamic, String>(source);
+      final s = ListSignal<String>([])..value = view;
+      final w = watch(s);
+
+      expect(view.runtimeType, raw.cast<String>().runtimeType);
+      expect(() => s.add('c'), throwsA(same(source.error)));
+
+      expect(raw, ['c', 'b']);
+      expect(w.effectReruns, 1);
+      expect(s.untrackedHasPreviousValue, isFalse);
+    });
   });
 
   group('MapSignal', () {
@@ -5856,6 +6051,256 @@ void main() {
       expect(w.effectReruns, 1);
     });
 
+    for (final history in [false, true]) {
+      test('update restoring its backing keeps the two replacements, '
+          'history $history', () {
+        final s = MapSignal({'c': 1, 'b': 0}, trackPreviousValue: history);
+        final original = s.untrackedValue;
+        final intermediate = {'z': 9};
+        final w = watch(s);
+
+        s.update('c', (value) {
+          s
+            ..['b'] = 7
+            ..value = intermediate
+            ..value = original;
+          return value;
+        });
+
+        expect(s.untrackedValue, same(original));
+        expect(w.calls, [
+          [
+            if (history) {'c': 1, 'b': 0} else null,
+            intermediate,
+          ],
+          [
+            if (history) intermediate else null,
+            {'c': 1, 'b': 7},
+          ],
+        ]);
+        expect(s.untrackedPreviousValue, same(history ? intermediate : null));
+        expect(w.effectReruns, 2);
+      });
+
+      test('update writes after restoring a backing from a shared view, '
+          'history $history', () {
+        final s = MapSignal({'c': 1, 'b': 0}, trackPreviousValue: history);
+        final original = s.untrackedValue;
+        final intermediate = MapView(original);
+        final w = watch(s);
+
+        s.update('c', (_) {
+          s
+            ..['b'] = 7
+            ..value = intermediate
+            ..value = original;
+          return 2;
+        });
+
+        expect(s.untrackedValue, same(original));
+        expect(w.calls.map((call) => call.last), [
+          {'c': 1, 'b': 7},
+          {'c': 1, 'b': 7},
+          {'c': 2, 'b': 7},
+        ]);
+        expect(s.untrackedPreviousValue, history ? {'c': 1, 'b': 7} : null);
+        expect(w.effectReruns, 3);
+      });
+
+      for (final equals in [false, true]) {
+        test('batched restoration keeps a write made before it '
+            '(equals $equals, history $history)', () {
+          final s = MapSignal(
+            {'c': 1, 'b': 0},
+            equals: equals,
+            trackPreviousValue: history,
+          );
+          final original = s.untrackedValue;
+          final intermediate = {'z': 9};
+          final w = watch(s);
+
+          batch(() {
+            s.update('c', (value) {
+              s
+                ..['b'] = 7
+                ..value = intermediate
+                ..value = original;
+              return value;
+            });
+            expect(w.effectReruns, 0);
+          });
+
+          expect(s.untrackedValue, same(original));
+          expect(w.calls, [
+            [
+              if (history) intermediate else null,
+              {'c': 1, 'b': 7},
+            ],
+          ]);
+          expect(s.untrackedPreviousValue, same(history ? intermediate : null));
+          expect(w.effectReruns, 1);
+        });
+      }
+
+      test('a failed update delivers its write after restoring the backing, '
+          'history $history', () {
+        final s = MapSignal({'c': 1, 'b': 0}, trackPreviousValue: history);
+        final original = s.untrackedValue;
+        final w = watch(s);
+        final effect = Effect(() {
+          if (s['b'] == 7) throw StateError('effect');
+        });
+        addTearDown(effect.dispose);
+
+        _expectMutationErrorWins(() {
+          s.update('c', (_) {
+            s
+              ..value = {'z': 9}
+              ..value = original
+              ..['b'] = 7;
+            return _throwAfter<int>([]).first;
+          });
+        });
+
+        expect(w.calls.map((call) => call.last), [
+          {'z': 9},
+          {'c': 1, 'b': 0},
+          {'c': 1, 'b': 7},
+        ]);
+        expect(s.untrackedPreviousValue, history ? {'c': 1, 'b': 0} : null);
+      });
+    }
+
+    test('restoring an identity backing preserves distinct equal keys', () {
+      final first = _Same(1);
+      final second = _Same(2);
+      final original = Map<_Same, int>.identity()
+        ..[first] = 1
+        ..[second] = 0;
+      final intermediate = <_Same, int>{};
+      final s = MapSignal(original);
+      addTearDown(s.dispose);
+      final seen = <List<int>>[];
+      final effect = Effect(() => seen.add(s.value.values.toList()));
+      addTearDown(effect.dispose);
+
+      s.update(first, (value) {
+        s
+          ..[second] = 7
+          ..value = intermediate
+          ..value = original;
+        return value;
+      });
+
+      expect(seen, [
+        [1, 0],
+        <int>[],
+        [1, 7],
+      ]);
+      expect(s.untrackedPreviousValue, same(intermediate));
+    });
+
+    for (final changed in [false, true]) {
+      for (final unreadableKey in [false, true]) {
+        test('restoring a cast map (unreadable key $unreadableKey, '
+            'changed after restoration $changed)', () {
+          final original = <Object, Object>{
+            'c': 'old',
+            'b': 'untouched',
+            if (unreadableKey) 42: 'unread' else 'unread': 42,
+          }.cast<String, String>();
+          final s = MapSignal(original, trackPreviousValue: false);
+          addTearDown(s.dispose);
+          final seen = <(String?, String?)>[];
+          final effect = Effect(() => seen.add((s['c'], s['b'])));
+          addTearDown(effect.dispose);
+
+          s.update('c', (value) {
+            s
+              ..['b'] = 'changed'
+              ..value = {'z': 'temporary'}
+              ..value = original;
+            return changed ? 'new' : value;
+          });
+
+          expect(seen, [
+            ('old', 'untouched'),
+            (null, null),
+            ('old', 'changed'),
+            if (changed) ('new', 'changed'),
+          ]);
+          expect(s.untrackedValue, same(original));
+        });
+      }
+    }
+
+    test('a write after restoring an unreadable map drops its history', () {
+      final raw = <String, Object>{'c': 'old', 'unread': 'readable'};
+      final original = raw.cast<String, String>();
+      final signal = MapSignal(original);
+      addTearDown(signal.dispose);
+      final values = <String?>[];
+      final effect = Effect(() => values.add(signal['c']));
+      addTearDown(effect.dispose);
+
+      signal.update('c', (_) {
+        signal.value = {'z': 'temporary'};
+        raw['unread'] = 42;
+        signal.value = original;
+        return 'new';
+      });
+
+      expect(values, ['old', null, 'old', 'new']);
+      expect(signal.untrackedHasPreviousValue, isFalse);
+      expect(signal.untrackedPreviousValue, isNull);
+    });
+
+    test('replacing a restored unreadable map drops its history', () {
+      final raw = <String, Object>{'c': 'old', 'unread': 'readable'};
+      final original = raw.cast<String, String>();
+      final signal = MapSignal(original);
+      addTearDown(signal.dispose);
+      final values = <String?>[];
+      final effect = Effect(() => values.add(signal['c']));
+      addTearDown(effect.dispose);
+
+      signal.update('c', (value) {
+        signal.value = {'z': 'temporary'};
+        raw['unread'] = 42;
+        signal
+          ..value = original
+          ..value = {'c': 'new'};
+        return value;
+      });
+
+      expect(values, ['old', null, 'old', 'new']);
+      expect(signal.untrackedHasPreviousValue, isFalse);
+      expect(signal.untrackedPreviousValue, isNull);
+    });
+
+    test('a restored cast map can hide an arbitrary source key type', () {
+      final original = <Comparable<dynamic>, String>{
+        'c': 'old',
+        'b': 'untouched',
+        42: 'unread',
+      }.cast<String, String>();
+      final signal = MapSignal(original, trackPreviousValue: false);
+      addTearDown(signal.dispose);
+      final seen = <(String?, String?)>[];
+      final effect = Effect(() => seen.add((signal['c'], signal['b'])));
+      addTearDown(effect.dispose);
+
+      signal.update('c', (value) {
+        signal
+          ..['b'] = 'changed'
+          ..value = {'z': 'temporary'}
+          ..value = original;
+        return value;
+      });
+
+      expect(seen, [('old', 'untouched'), (null, null), ('old', 'changed')]);
+    });
+
     final views = <String, Map<String, int> Function(MapSignal<String, int>)>{
       'untrackedValue': (s) => s.untrackedValue,
       'a cast view': (s) => s.untrackedValue.cast<String, int>(),
@@ -7340,7 +7785,7 @@ void main() {
       expect(signal.runtimeType, plain.runtimeType);
     });
 
-    test('replaceRange that only removes reads no slot before the write', () {
+    test('a full custom replaceRange that only removes saves its slots', () {
       final plain = _CountingList(100)..replaceRange(0, 100, const []);
       final backing = _CountingList(100);
       final s = ListSignal<int>([], trackPreviousValue: false)..value = backing;
@@ -7349,7 +7794,7 @@ void main() {
 
       s.replaceRange(0, 100, const []);
 
-      expect(backing.reads, plain.reads);
+      expect(backing.reads, plain.reads + 100);
       expect(s.untrackedValue, isEmpty);
     });
   });
@@ -7600,7 +8045,7 @@ void main() {
   });
 
   group('adversarial round 3', () {
-    test('replaceRange with a shorter list reads no slot before the write', () {
+    test('custom replaceRange with a shorter list saves its slots', () {
       final plain = _CountingList(100)..replaceRange(0, 100, const [7]);
       final backing = _CountingList(100);
       final s = ListSignal<int>([], trackPreviousValue: false)..value = backing;
@@ -7615,7 +8060,7 @@ void main() {
 
       s.replaceRange(0, 100, const [7]);
 
-      expect(backing.reads, plain.reads);
+      expect(backing.reads, plain.reads + 100);
       expect(s.untrackedValue, [7]);
       expect(runs, 2);
     });
@@ -7691,6 +8136,78 @@ void main() {
         if (history) expect(s.untrackedPreviousValue, isEmpty);
       });
 
+      test('addAll follows updates to a native MapSignal source, '
+          'history $history', () {
+        final source = MapSignal({'b': 0}, trackPreviousValue: false);
+        final target = MapSignal({'a': 0, 'b': 0}, trackPreviousValue: history);
+        addTearDown(source.dispose);
+        addTearDown(target.dispose);
+        final watch = _Watch(target, Map<String, int>.of);
+
+        source['b'] = 1;
+        final effect = Effect(() => target.addAll(source));
+        addTearDown(effect.dispose);
+        source['b'] = 2;
+
+        expect(target.untrackedValue, {'a': 0, 'b': 2});
+        expect(watch.calls, [
+          [
+            if (history) {'a': 0, 'b': 0} else null,
+            {'a': 0, 'b': 1},
+          ],
+          [
+            if (history) {'a': 0, 'b': 1} else null,
+            {'a': 0, 'b': 2},
+          ],
+        ]);
+        expect(watch.effectReruns, 2);
+      });
+
+      test('addAll keeps a MapSignal subclass traversal, history $history', () {
+        final source = _CustomAddAllSignal();
+        final target = MapSignal({'a': 0, 'b': 0}, trackPreviousValue: history);
+        addTearDown(source.dispose);
+        addTearDown(target.dispose);
+        final watch = _Watch(target, Map<String, int>.of);
+
+        target.addAll(source);
+
+        expect(target.untrackedValue, {'a': 0, 'b': 1});
+        expect(watch.effectReruns, 1);
+      });
+
+      test('addAll tracks writes made by the source replacement comparator, '
+          'history $history', () {
+        final raw = {'a': 0, 'b': 0};
+        final target = MapSignal(raw, trackPreviousValue: history);
+        var delivering = false;
+        final source = MapSignal(
+          {'a': 1},
+          comparator: (before, after) {
+            if (delivering) raw['b'] = 7;
+            return identical(before, after);
+          },
+        );
+        addTearDown(source.dispose);
+        addTearDown(target.dispose);
+        final watch = _Watch(target, Map<String, int>.of);
+
+        batch(() {
+          source.value = {'a': 2};
+          delivering = true;
+          target.addAll(source);
+          delivering = false;
+        });
+
+        expect(watch.calls, [
+          [
+            if (history) {'a': 0, 'b': 0} else null,
+            {'a': 2, 'b': 7},
+          ],
+        ]);
+        expect(watch.effectReruns, 1);
+      });
+
       final views = <String, Map<String, int> Function(Map<String, int>)>{
         'custom input': (map) => map,
         'MapView': MapView.new,
@@ -7747,6 +8264,25 @@ void main() {
   });
 
   group('point mutation hashing without history', () {
+    test('map write classification follows backing replacements', () {
+      final signal = MapSignal({'a': 0}, trackPreviousValue: false);
+      addTearDown(signal.dispose);
+      final watch = _Watch(signal, Map<String, int>.of);
+      signal['a'] = 1;
+
+      signal.value = _IgnoredMapWrite({'a': 1});
+      signal['a'] = 2;
+
+      expect(signal.untrackedValue, {'a': 1});
+      expect(watch.effectReruns, 2);
+
+      signal.value = {'a': 2};
+      signal['a'] = 3;
+
+      expect(signal.untrackedValue, {'a': 3});
+      expect(watch.effectReruns, 4);
+    });
+
     test('a native map overwrite hashes only for the lookup and write', () {
       var hashes = 0;
       final key = _HashKey(() {
@@ -7811,6 +8347,23 @@ class _AddAllBacking extends MapView<int, int> {
     callback?.call();
     return super[key];
   }
+}
+
+class _CustomAddAllSignal extends MapSignal<String, int> {
+  _CustomAddAllSignal() : super({'a': 1});
+
+  @override
+  Type get runtimeType => throw StateError('unexpected type inspection');
+
+  @override
+  void forEach(void Function(String, int) action) => action('b', 1);
+}
+
+class _IgnoredMapWrite extends MapView<String, int> {
+  _IgnoredMapWrite(super.map);
+
+  @override
+  void operator []=(String key, int value) {}
 }
 
 class _AddAllInput extends DelegatingMap<String, int> {
