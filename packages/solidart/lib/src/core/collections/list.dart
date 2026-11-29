@@ -1008,13 +1008,17 @@ class ListSignal<E> extends Signal<List<E>>
     }
     // Check for writes during a length read without subscribing the caller.
     int? readLength() => untracked(() {
-      final version = _mutationVersion;
-      final length = list.length;
-      if (version == _mutationVersion) return length;
+      try {
+        final version = _mutationVersion;
+        final length = list.length;
+        if (version == _mutationVersion) return length;
 
-      final retryVersion = _mutationVersion;
-      final retry = list.length;
-      return retryVersion == _mutationVersion ? retry : null;
+        final retryVersion = _mutationVersion;
+        final retry = list.length;
+        return retryVersion == _mutationVersion ? retry : null;
+      } on Object {
+        return null;
+      }
     });
 
     bool Function()? sampleRemovalSlot(int removalIndex) {
@@ -1049,18 +1053,16 @@ class ListSignal<E> extends Signal<List<E>>
 
     var length = readLength();
     final interrupted = length == null;
-    final stable = version == _mutationVersion;
+    final originalSnapshotVersion = version;
+    int? slotVersion;
     bool Function()? failedSlotChanged;
-    if (!stable && removalIndex != null && identical(list, _untrackedValue)) {
-      final slotVersion = _mutationVersion;
+    if ((interrupted || originalSnapshotVersion != _mutationVersion) &&
+        removalIndex != null &&
+        identical(list, _untrackedValue)) {
+      slotVersion = _mutationVersion;
       failedSlotChanged = sampleRemovalSlot(removalIndex);
       if (slotVersion != _mutationVersion) {
-        try {
-          length = readLength();
-        } on Object {
-          // The slot read invalidated the old length. Recovery is optional.
-          length = null;
-        }
+        length = readLength();
       }
     }
     final recoverLength =
@@ -1071,41 +1073,53 @@ class ListSignal<E> extends Signal<List<E>>
       // The change check still uses the length and guarded slot sample.
       final recoveryVersion = _mutationVersion;
       try {
-        final snapshot = trackPreviousValue
+        final snapshot = trackPreviousValue && version != _mutationVersion
             ? untracked(() => _saveResize(list))
             : null;
         if (snapshot != null && recoveryVersion == _mutationVersion) {
           version = recoveryVersion;
           (before, readable) = snapshot;
+        }
+        if (version == _mutationVersion) {
           length = before.length;
         }
-        length = readLength();
+        length =
+            readLength() ??
+            (recoveryVersion == _mutationVersion ? length : null);
       } on Object {
         // A failed observation must leave the backing operation in charge.
         if (recoveryVersion != _mutationVersion) length = null;
       }
-      if (recoveryVersion != _mutationVersion &&
-          failedSlotChanged != null &&
-          removalIndex != null &&
-          identical(list, _untrackedValue)) {
-        // Recovery invalidated the original slot sample. Refresh it once.
-        final slotVersion = _mutationVersion;
-        failedSlotChanged = sampleRemovalSlot(removalIndex);
-        if (slotVersion != _mutationVersion) length = null;
-      }
+    }
+    final recovering = interrupted || recoverLength;
+    if (removalIndex != null &&
+        slotVersion != null &&
+        (slotVersion != _mutationVersion ||
+            (recoverLength && failedSlotChanged == null)) &&
+        identical(list, _untrackedValue)) {
+      // A missing or invalidated slot sample gets one more attempt.
+      final retryVersion = _mutationVersion;
+      failedSlotChanged = sampleRemovalSlot(removalIndex);
+      if (retryVersion != _mutationVersion) length = null;
     }
     bool lengthDiffers(int previousLength) => untracked(() {
-      if (!interrupted && !recoverLength) return list.length != previousLength;
+      if (!recovering) return list.length != previousLength;
 
-      // Use the recovered length only if the final read also succeeds
-      // without a write. A failed read leaves the guarded slot check in place.
+      // Retry a failed read only while the backing and version still match.
+      // A missing length leaves the guarded slot check in place.
       final version = _mutationVersion;
-      try {
-        final length = list.length;
-        return version == _mutationVersion && length != previousLength;
-      } on Object {
-        return false;
+      for (var attempt = 0; attempt < 2; attempt++) {
+        try {
+          final length = list.length;
+          return version == _mutationVersion && length != previousLength;
+        } on Object {
+          if (version != _mutationVersion ||
+              !identical(list, _untrackedValue)) {
+            return false;
+          }
+        }
       }
+      return false;
     });
 
     List<E> restorePrevious(List<E> _) => before.cast<E>();
@@ -1113,10 +1127,15 @@ class ListSignal<E> extends Signal<List<E>>
         trackPreviousValue && readable && version == _mutationVersion
         ? restorePrevious
         : null;
-    final check = stable
-        ? () => untracked(
-            () => _rangeChanged(list, 0, before.length, before, 0),
-          )
+    final check = originalSnapshotVersion == _mutationVersion
+        ? () => untracked(() {
+            if (recovering && originalSnapshotVersion != _mutationVersion) {
+              return false;
+            }
+            final changed = _rangeChanged(list, 0, before.length, before, 0);
+            return changed &&
+                (!recovering || originalSnapshotVersion == _mutationVersion);
+          })
         : null;
     return _mutate(
       write,
@@ -1125,7 +1144,9 @@ class ListSignal<E> extends Signal<List<E>>
       undo: restore,
       copyPrevious: restore == null ? (_) => null : null,
       slotChanged: checkOnSuccess ? check : null,
-      failedSlotChanged: failedSlotChanged ?? (checkOnSuccess ? null : check),
+      failedSlotChanged: check != null
+          ? (checkOnSuccess ? null : check)
+          : failedSlotChanged,
       undoDuringWrite: restore,
       copyPreviousOnNestedWrite: savePreviousOnNestedWrite ? restore : null,
     );
