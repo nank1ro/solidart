@@ -402,6 +402,18 @@ class _ReentrantLengthList extends DelegatingList<int> {
   }
 }
 
+class _SnapshotLengthList extends _ReentrantLengthList {
+  _SnapshotLengthList(super.base, this.observeLength);
+
+  final void Function() observeLength;
+
+  @override
+  Iterator<int> get iterator {
+    onLength = observeLength;
+    return super.iterator;
+  }
+}
+
 class _RejectingRemovalList extends _ReentrantList {
   _RejectingRemovalList(super._elements, {required this.changesSlot});
 
@@ -2480,6 +2492,32 @@ void main() {
   });
 
   group('ListSignal', () {
+    for (final history in [false, true]) {
+      test('resize length sampling does not track incidental signal reads, '
+          'history $history', () {
+        final dependency = Signal(0);
+        addTearDown(dependency.dispose);
+        var lengthReads = 0;
+        final values = [1, 2];
+        final backing = _SnapshotLengthList(values, () {
+          lengthReads++;
+          dependency.value;
+        });
+        final list = ListSignal<int>([], trackPreviousValue: history)
+          ..value = backing;
+        addTearDown(list.dispose);
+
+        final effect = Effect(() => list.add(3));
+        addTearDown(effect.dispose);
+        expect(lengthReads, 1);
+
+        dependency.value = 1;
+
+        expect(values, [1, 2, 3]);
+        expect(lengthReads, 1);
+      });
+    }
+
     for (final history in [false, true]) {
       test('the constructor copies a narrower list into the declared type, '
           'history $history', () {

@@ -1006,9 +1006,8 @@ class ListSignal<E> extends Signal<List<E>>
       version = _mutationVersion;
       (before, readable) = untracked(() => _saveResize(list));
     }
-    // Reading the length can itself run a write. Check it before accepting
-    // a snapshot or taking the fallback slot sample.
-    int? readLength() {
+    // Check for writes during a length read without subscribing the caller.
+    int? readLength() => untracked(() {
       final version = _mutationVersion;
       final length = list.length;
       if (version == _mutationVersion) return length;
@@ -1016,7 +1015,7 @@ class ListSignal<E> extends Signal<List<E>>
       final retryVersion = _mutationVersion;
       final retry = list.length;
       return retryVersion == _mutationVersion ? retry : null;
-    }
+    });
 
     var length = readLength();
     List<E> restorePrevious(List<E> _) => before.cast<E>();
