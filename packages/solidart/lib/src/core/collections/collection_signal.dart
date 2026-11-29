@@ -607,7 +607,8 @@ mixin _CollectionSignal<C extends Object> on Signal<C> {
         final current = _untrackedValue;
         final previous = untracked(() {
           // A callback can read history after its current write has started.
-          final source = identical(_mutating, current)
+          final source =
+              _pendingUndoUsesBacking && identical(_mutating, current)
               ? _mutatingPrevious ?? _mutatingUndo?.call(current) ?? current
               : current;
           return step(source);

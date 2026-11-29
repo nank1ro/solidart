@@ -1540,7 +1540,7 @@ void main() {
 
       for (final lengthChange in ['slot check', 'length getter', 'effect']) {
         test(
-          'append does not report a length already delivered, '
+          'append reports the final length after nested delivery, '
           'history $history, length changes in $lengthChange',
           () {
             final values = [1, 2];
@@ -1572,7 +1572,8 @@ void main() {
             s.add(3);
 
             if (lengthChange == 'effect') {
-              expect(seen.last, 4);
+              // The effect writes directly to the backing during delivery.
+              expect(seen, anyOf(equals([2, 4]), equals([2, 4, 4])));
             } else {
               expect(seen, [2, 4]);
             }
@@ -3378,6 +3379,31 @@ void main() {
 
         expect(insideSetter, history ? [1, 2] : null);
         expect(s.untrackedValue, [9, 2, 3]);
+        expect(s.untrackedPreviousValue, history ? [1, 2, 3] : null);
+      });
+
+      test('a custom setter can read detached history with an unreadable slot, '
+          'history $history', () {
+        final values = [1, 2];
+        final backing = _ReentrantList(values);
+        final s = ListSignal<int>([], trackPreviousValue: history)
+          ..value = backing;
+        addTearDown(s.dispose);
+        s.add(3);
+
+        List<int>? insideSetter;
+        backing.onWrite = () {
+          backing.onRead = (index) {
+            if (index == 1) throw StateError('slot unavailable');
+          };
+          insideSetter = s.previousValue;
+        };
+
+        s[0] = 9;
+
+        expect(insideSetter, history ? [1, 2] : null);
+        expect(values, [9, 2, 3]);
+        backing.onRead = null;
         expect(s.untrackedPreviousValue, history ? [1, 2, 3] : null);
       });
 
