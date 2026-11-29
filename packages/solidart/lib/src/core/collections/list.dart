@@ -1079,6 +1079,69 @@ class ListSignal<E> extends Signal<List<E>>
         );
   }
 
+  bool _resizeLengthDiffers(
+    List<E> list,
+    int previousLength, {
+    ({int version, int committedChanges})? sample,
+  }) {
+    final signal = _internalSignal;
+    var changedAfterPublication = false;
+    final differs = _compareResize(list, (_) {
+      changedAfterPublication = false;
+      final outer = _resizePublication;
+      final publication = _resizePublication = outer ?? _ResizePublication();
+      final commitsBeforeRead = signal.committedChanges;
+      try {
+        return list.length != previousLength;
+      } finally {
+        try {
+          changedAfterPublication = _lengthChangedAfterPublication(
+            list,
+            publication,
+            commitsBeforeRead,
+          );
+        } finally {
+          _resizePublication = outer;
+        }
+      }
+    }, sample: sample);
+    return differs ||
+        (changedAfterPublication && identical(list, _untrackedValue));
+  }
+
+  bool _lengthChangedAfterPublication(
+    List<E> list,
+    _ResizePublication<List<E>> publication,
+    int commitsBeforeRead,
+  ) {
+    final signal = _internalSignal;
+    for (var attempt = 0; attempt < 2; attempt++) {
+      final reported = publication.sample;
+      final commits = signal.committedChanges;
+      if (reported == null ||
+          !identical(reported.backing, list) ||
+          !identical(list, _untrackedValue) ||
+          reported.version != _mutationVersion ||
+          commitsBeforeRead == commits ||
+          reported.commits == commits) {
+        return false;
+      }
+      // The interrupted getter can fail or return its old length.
+      // Compare a fresh sample with the length before nested delivery.
+      final current = _resampleLength(
+        list,
+        () =>
+            identical(list, _untrackedValue) &&
+            reported.version == _mutationVersion &&
+            commits == signal.committedChanges,
+      );
+      if (current != null) return reported.length != current;
+      if (commits == signal.committedChanges) return false;
+      // A newer publication gets one confirmation against its own length.
+    }
+    return false;
+  }
+
   R _opaqueResize<R>(
     List<E> list,
     R Function(List<E>) write, {
@@ -1089,8 +1152,8 @@ class ListSignal<E> extends Signal<List<E>>
   }) {
     bool isCurrentBacking() => identical(list, _untrackedValue);
     final signal = _internalSignal;
-    bool lengthDiffers(int previousLength) =>
-        _compareResize(list, (_) => list.length != previousLength);
+    bool compareLength(int previousLength) =>
+        _resizeLengthDiffers(list, previousLength);
 
     if (identical(_mutating, list) && _mutatingPrevious != null) {
       // The enclosing mutation checks its copy against the final contents.
@@ -1099,7 +1162,7 @@ class ListSignal<E> extends Signal<List<E>>
         backing: list,
         initialLength: (
           value: untracked(() => list.length),
-          differs: lengthDiffers,
+          differs: compareLength,
         ),
         failedResizeChanged: removalIndex == null
             ? _elementsDiffer
@@ -1280,7 +1343,7 @@ class ListSignal<E> extends Signal<List<E>>
       failedSlotChanged = () =>
           snapshotChanged(failed: true) || (targetSlotChanged?.call() ?? false);
     }
-    var checkLength = lengthDiffers;
+    var checkLength = compareLength;
     if (length == null && detached) {
       // The write can restore a detached backing. Save the last length
       // without reading that backing and compare it only if still needed.
@@ -1289,17 +1352,15 @@ class ListSignal<E> extends Signal<List<E>>
         committedChanges: signal.committedChanges,
       );
       length = before.length;
-      checkLength = (previousLength) => _compareResize(
-        list,
-        (_) => list.length != previousLength,
-        sample: sample,
-      );
+      checkLength = (previousLength) =>
+          _resizeLengthDiffers(list, previousLength, sample: sample);
     }
     return _mutate(
       write,
       backing: list,
       initialLength: (value: length, differs: checkLength),
       undo: restore,
+      undoUsesBacking: false,
       copyPrevious: restore == null ? (_) => null : null,
       slotChanged: checkOnSuccess ? check : null,
       failedSlotChanged: failedSlotChanged,
@@ -1495,6 +1556,7 @@ class ListSignal<E> extends Signal<List<E>>
   }
 
   (List<Object?>, bool) _saveResize(List<E> list) {
+    final version = _mutationVersion;
     final length = list.length;
     final before = List<Object?>.filled(length, null, growable: true);
     var index = 0;
@@ -1510,7 +1572,11 @@ class ListSignal<E> extends Signal<List<E>>
     }
     var readable = true;
     for (; index < length; index++) {
-      final value = _readSlot(list, index);
+      var value = _readSlot(list, index);
+      if (identical(value, _unreadable) && version == _mutationVersion) {
+        // Retry so a transient error does not look like a repaired slot.
+        value = _readSlot(list, index);
+      }
       if (identical(value, _unreadable)) readable = false;
       before[index] = value;
     }
@@ -1537,8 +1603,9 @@ class ListSignal<E> extends Signal<List<E>>
       if (version != null && version != _mutationVersion) return false;
       if (identical(previous, after)) continue;
       if (observation == null) return true;
-      if (identical(previous, _unreadable)) continue;
-      if (!observation.confirmSlots && !identical(after, _unreadable)) {
+      if (!observation.confirmSlots &&
+          !identical(after, _unreadable) &&
+          !identical(previous, _unreadable)) {
         return true;
       }
       final confirmed = _confirmSlotRead(

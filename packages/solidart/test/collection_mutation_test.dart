@@ -166,6 +166,41 @@ class _PartialCastAppend extends DelegatingList<dynamic> {
   }
 }
 
+class _RejectingCastResize extends DelegatingList<int> {
+  _RejectingCastResize(this.raw, this.repairIndex) : super(raw.cast());
+
+  final List<Object> raw;
+  final int? repairIndex;
+  final error = UnsupportedError('resize rejected');
+  int? unavailableOnce;
+
+  @override
+  int operator [](int index) {
+    if (index == unavailableOnce) {
+      unavailableOnce = null;
+      throw StateError('slot unavailable');
+    }
+    return super[index];
+  }
+
+  Never _reject() {
+    if (repairIndex case final index?) raw[index] = 9;
+    throw error;
+  }
+
+  @override
+  void add(int value) => _reject();
+
+  @override
+  void insert(int index, int value) => _reject();
+
+  @override
+  int removeAt(int index) => _reject();
+
+  @override
+  int removeLast() => _reject();
+}
+
 class _CountingMap extends DelegatingMap<int, int> {
   _CountingMap([int entryCount = 100])
     : super({for (var i = 0; i < entryCount; i++) i: i});
@@ -1261,6 +1296,290 @@ void main() {
         expect(s.untrackedPreviousValue, history ? [1, 2, 3] : null);
       });
 
+      for (final (nestedResize, nestedPointWrite) in [
+        (false, true),
+        (true, false),
+        (true, true),
+      ]) {
+        test('append reports a length change after a nested publication, '
+            'history $history, nested resize $nestedResize, '
+            'nested point write $nestedPointWrite', () {
+          final values = [1, 2];
+          final backing = _ReentrantList(values);
+          final s = ListSignal<int>([], trackPreviousValue: history)
+            ..value = backing;
+          addTearDown(s.dispose);
+          final length = Computed(() => s.value.length);
+          addTearDown(length.dispose);
+          final seen = <int>[];
+          final effect = Effect(() => seen.add(length.value));
+          addTearDown(effect.dispose);
+          backing.afterAdd = () => backing.onLength = () {
+            if (nestedResize) {
+              backing.afterAdd = nestedPointWrite
+                  ? () => backing.onLength = () => s[0] = 7
+                  : null;
+              s.add(4);
+              values.add(5);
+            } else {
+              s[0] = 7;
+              values.add(4);
+            }
+          };
+
+          s.add(3);
+
+          expect(seen, nestedResize ? [2, 4, 5] : [2, 3, 4]);
+          expect(
+            s.untrackedPreviousValue,
+            history && !nestedPointWrite ? [1, 2, 3] : null,
+          );
+        });
+      }
+
+      final resizeOperations = <String, void Function(ListSignal<int>)>{
+        'add': (s) => s.add(7),
+        'insert': (s) => s.insert(1, 7),
+        'removeAt': (s) => s.removeAt(1),
+        'removeLast': (s) => s.removeLast(),
+      };
+
+      test('a transiently unreadable slot does not make a rejection a write, '
+          'history $history', () {
+        final raw = <Object>['bad', 2];
+        final backing = _RejectingCastResize(raw, null);
+        final s = ListSignal<int>([], trackPreviousValue: history)
+          ..value = backing;
+        addTearDown(s.dispose);
+        final seen = <Object>[];
+        final effect = Effect(() {
+          s.value;
+          seen.add(raw[1]);
+        });
+        addTearDown(effect.dispose);
+        backing.unavailableOnce = 1;
+
+        expect(() => s.add(7), throwsA(same(backing.error)));
+
+        expect(seen, [2]);
+        expect(s.untrackedPreviousValue, history ? isEmpty : isNull);
+      });
+
+      for (final operation in resizeOperations.entries) {
+        for (final index in [null, 0, 1]) {
+          test('a rejected ${operation.key} reports a repaired cast slot, '
+              'history $history, repair index $index', () {
+            final slotIndex = index ?? 1;
+            final raw = <Object>[1, 2]..[slotIndex] = 'bad';
+            final backing = _RejectingCastResize(raw, index);
+            final s = ListSignal<int>([], trackPreviousValue: history)
+              ..value = backing;
+            addTearDown(s.dispose);
+            final slot = Computed<int?>(() {
+              try {
+                return s.value[slotIndex];
+                // ignore: avoid_catching_errors
+              } on TypeError {
+                return null;
+              }
+            });
+            addTearDown(slot.dispose);
+            final seen = <int?>[];
+            final effect = Effect(() => seen.add(slot.value));
+            addTearDown(effect.dispose);
+
+            expect(() => operation.value(s), throwsA(same(backing.error)));
+
+            expect(seen, [null, if (index != null) 9]);
+            expect(
+              s.untrackedPreviousValue,
+              history && index == null ? isEmpty : isNull,
+            );
+          });
+        }
+      }
+
+      for (final changesAgain in [false, true]) {
+        test('append checks the final length after an interrupted getter, '
+            'history $history, changes again $changesAgain', () {
+          final values = [1, 2];
+          final backing = _StaleLengthRemovalList(values);
+          final s = ListSignal<int>([], trackPreviousValue: history)
+            ..value = backing;
+          addTearDown(s.dispose);
+          final seen = <int>[];
+          final effect = Effect(() => seen.add(s.value.length));
+          addTearDown(effect.dispose);
+          backing.afterAdd = () => backing.onLength = () {
+            backing.afterAdd = null;
+            s.add(4);
+            if (changesAgain) values.add(5);
+          };
+
+          s.add(3);
+
+          expect(seen, [2, 4, if (changesAgain) 5]);
+        });
+      }
+
+      for (final scenario in [
+        'interrupted getter throws',
+        'first confirmation throws',
+        'second confirmation throws after a raw change',
+        'confirmation publishes again before a raw change',
+        'publication length read runs another write',
+      ]) {
+        test(
+          'append recovers the final length, history $history, $scenario',
+          () {
+            final values = [1, 2];
+            final backing = _StaleLengthRemovalList(values);
+            final s = ListSignal<int>([], trackPreviousValue: history)
+              ..value = backing;
+            addTearDown(s.dispose);
+            final length = Computed(() => s.value.length);
+            addTearDown(length.dispose);
+            final seen = <int>[];
+            final effect = Effect(() => seen.add(length.value));
+            addTearDown(effect.dispose);
+            backing.afterAdd = () => backing.onLength = () {
+              if (scenario == 'publication length read runs another write') {
+                backing.onWrite = () => backing.onRead = (_) {
+                  backing
+                    ..onRead = null
+                    ..onLength = () => s[1] = 8;
+                };
+              }
+              s[0] = 7;
+              switch (scenario) {
+                case 'interrupted getter throws':
+                  values.add(4);
+                  throw StateError('length unavailable');
+                case 'first confirmation throws':
+                  values.add(4);
+                  backing.onLength = () =>
+                      throw StateError('length unavailable');
+                case 'second confirmation throws after a raw change':
+                  backing.onLength = () {
+                    values.add(4);
+                    backing.onLength = () =>
+                        throw StateError('length unavailable');
+                  };
+                case 'confirmation publishes again before a raw change':
+                  backing.onLength = () {
+                    s[1] = 8;
+                    values.add(4);
+                  };
+                case 'publication length read runs another write':
+                  values.add(4);
+              }
+            };
+
+            s.add(3);
+
+            expect(seen, [2, 3, 4]);
+            expect(s.untrackedPreviousValue, isNull);
+          },
+        );
+      }
+
+      test(
+        'append publishes a later length change made by a confirmation read, '
+        'history $history',
+        () {
+          final values = [1, 2];
+          final backing = _StaleLengthRemovalList(values);
+          final s = ListSignal<int>([], trackPreviousValue: history)
+            ..value = backing;
+          addTearDown(s.dispose);
+          final length = Computed(() => s.value.length);
+          addTearDown(length.dispose);
+          final seen = <int>[];
+          final effect = Effect(() {
+            final current = length.value;
+            seen.add(current);
+            if (current == 3) backing.onLength = () => values.add(4);
+          });
+          addTearDown(effect.dispose);
+          backing.afterAdd = () => backing.onLength = () => s[0] = 7;
+
+          s.add(3);
+
+          expect(seen, [2, 3, 4]);
+        },
+      );
+
+      test('a successful opaque resize reports a repaired unreadable slot, '
+          'history $history', () {
+        final values = [1, 2];
+        final backing = _ReentrantList(values);
+        final s = ListSignal<int>([], trackPreviousValue: history)
+          ..value = backing;
+        addTearDown(s.dispose);
+        final seen = <int>[];
+        final effect = Effect(() {
+          s.value;
+          seen.add(values.first);
+        });
+        addTearDown(effect.dispose);
+        backing
+          ..onRead = (index) {
+            if (index == 0) throw StateError('unreadable');
+          }
+          ..afterAdd = () {
+            values.removeLast();
+            values[0] = 9;
+            backing.onRead = null;
+          };
+
+        s.add(3);
+
+        expect(seen, [1, 9]);
+        expect(s.untrackedPreviousValue, isNull);
+      });
+
+      for (final lengthChange in ['slot check', 'length getter', 'effect']) {
+        test(
+          'append does not report a length already delivered, '
+          'history $history, length changes in $lengthChange',
+          () {
+            final values = [1, 2];
+            final backing = _StaleLengthRemovalList(values);
+            final s = ListSignal<int>([], trackPreviousValue: history)
+              ..value = backing;
+            addTearDown(s.dispose);
+            final seen = <int>[];
+            final effect = Effect(() {
+              final value = s.value;
+              if (value.isNotEmpty && value[1] > 0) seen.add(value.length);
+            });
+            addTearDown(effect.dispose);
+            backing.afterAdd = () => backing.onLength = () {
+              backing.onWrite = () {
+                backing.onRead = (index) {
+                  if (lengthChange == 'effect' && index != 1) return;
+                  backing.onRead = null;
+                  if (lengthChange == 'length getter') {
+                    backing.onLength = () => values.add(4);
+                  } else {
+                    values.add(4);
+                  }
+                };
+              };
+              s[0] = 7;
+            };
+
+            s.add(3);
+
+            if (lengthChange == 'effect') {
+              expect(seen.last, 4);
+            } else {
+              expect(seen, [2, 4]);
+            }
+          },
+        );
+      }
+
       for (final reject in [false, true]) {
         test('a sample preserves history when the restore already notified, '
             'history $history, reject $reject', () {
@@ -1648,6 +1967,64 @@ void main() {
         expect(() => s.removeAt(1), throwsA(same(backing.error)));
         expect(seen.last, [7, 9]);
       });
+
+      for (final (nestedAppend, rawWrite, unreadable) in [
+        (false, false, 'never'),
+        (false, true, 'never'),
+        (true, true, 'never'),
+        (false, true, 'always'),
+        (false, false, 'once'),
+      ]) {
+        test(
+          'a restoration check keeps only usable history after a later write, '
+          'history $history, nested append $nestedAppend, raw write $rawWrite, '
+          'unreadable $unreadable',
+          () {
+            final values = [1, 2];
+            final backing = _RejectingRemovalList(values, changesSlot: true);
+            final s = ListSignal<int>([], trackPreviousValue: history)
+              ..value = backing;
+            addTearDown(s.dispose);
+            final seen = <List<int>>[];
+            final effect = Effect(() {
+              final current = s.value;
+              seen.add(List.of(identical(current, backing) ? values : current));
+            });
+            addTearDown(effect.dispose);
+            backing.afterRemoveAt = () {
+              s
+                ..value = [50]
+                ..value = backing;
+              backing.onLength = () {
+                if (nestedAppend) {
+                  s.add(6);
+                } else {
+                  if (unreadable != 'never') {
+                    backing.onWrite = () => backing.onRead = (index) {
+                      if (index != 1) return;
+                      if (unreadable == 'once') backing.onRead = null;
+                      throw StateError('slot unavailable');
+                    };
+                  }
+                  s[0] = 6;
+                }
+                if (rawWrite) values[1] = 7;
+              };
+            };
+
+            expect(() => s.removeAt(1), throwsA(same(backing.error)));
+
+            final expected = nestedAppend
+                ? [1, 7, 6]
+                : [6, if (rawWrite) 7 else 9];
+            expect(seen.last, expected);
+            expect(
+              s.untrackedPreviousValue,
+              history && unreadable != 'always' ? [1, 9] : null,
+            );
+          },
+        );
+      }
 
       test('a restoration check retains history from a later restoration, '
           'history $history', () {

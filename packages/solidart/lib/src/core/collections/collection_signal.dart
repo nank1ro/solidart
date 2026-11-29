@@ -533,6 +533,11 @@ class _ReplacementBaseline<C extends Object> {
   }
 }
 
+class _ResizePublication<C> {
+  bool reading = false;
+  ({C backing, int length, int version, int commits})? sample;
+}
+
 /// The mutation logic that [ListSignal], [MapSignal] and [SetSignal] share.
 mixin _CollectionSignal<C extends Object> on Signal<C> {
   /// The number of elements or entries in [collection].
@@ -549,6 +554,9 @@ mixin _CollectionSignal<C extends Object> on Signal<C> {
   /// value from the current collection. Every replacement of the value goes
   /// through [_setPreviousValue], which clears it.
   C Function(C)? _pendingUndo;
+
+  // An undo can instead return an already detached snapshot.
+  bool _pendingUndoUsesBacking = true;
 
   /// The history step whose input an active nested write may have changed.
   C Function(C)? _suspendedUndo;
@@ -646,6 +654,35 @@ mixin _CollectionSignal<C extends Object> on Signal<C> {
   /// The state of [_mutating] when an assignment restored it.
   ({C? previous, bool Function(C) differs, bool mayCoalesce})? _restoration;
 
+  C? _checkingRestoration;
+
+  void _preserveHistoryDuringRestoreCheck(C collection) {
+    final undo = _pendingUndo;
+    if (undo == null ||
+        !_pendingUndoUsesBacking ||
+        !identical(collection, _checkingRestoration)) {
+      return;
+    }
+    final version = _mutationVersion;
+    // The getter can still change the backing after this write publishes.
+    for (
+      var attempt = 0;
+      attempt < 2 &&
+          version == _mutationVersion &&
+          identical(collection, _untrackedValue) &&
+          identical(_pendingUndo, undo);
+      attempt++
+    ) {
+      try {
+        _settlePreviousValue();
+        return;
+      } on Object {
+        // Retry once while the same undo still describes this backing.
+      }
+    }
+    if (identical(_pendingUndo, undo)) _setRestoredPreviousValue(null);
+  }
+
   bool Function(C, C)? get _restoredContentsDiffer => null;
 
   ({C? previous, bool Function(C) differs})? _captureRestoredContents(
@@ -680,6 +717,58 @@ mixin _CollectionSignal<C extends Object> on Signal<C> {
 
   /// Counts writes that a reentrant collection snapshot must account for.
   int _mutationVersion = 0;
+
+  // Only set during an opaque resize's final length check.
+  _ResizePublication<C>? _resizePublication;
+
+  int? _resampleLength(C collection, bool Function() isCurrent) {
+    var reads = 0;
+    for (var attempt = 0; attempt < 3; attempt++) {
+      int? length;
+      try {
+        length = _lengthOf(collection);
+      } on Object {
+        // An optional read can fail without preventing the write.
+      }
+      if (!isCurrent()) return null;
+      // Require a fresh read after the first success, which may be stale.
+      if (length != null && ++reads == 2) return length;
+    }
+    return null;
+  }
+
+  void _samplePublishedLength(C collection, _ResizePublication<C> publication) {
+    if (publication.reading || !identical(collection, _untrackedValue)) return;
+    publication.reading = true;
+    try {
+      untracked(() {
+        for (var attempt = 0; attempt < 2; attempt++) {
+          final version = _mutationVersion;
+          final length = _resampleLength(
+            collection,
+            () =>
+                version == _mutationVersion &&
+                identical(collection, _untrackedValue),
+          );
+          if (length != null) {
+            publication.sample = (
+              backing: collection,
+              length: length,
+              version: version,
+              commits: _internalSignal.committedChanges,
+            );
+            return;
+          }
+          if (version == _mutationVersion ||
+              !identical(collection, _untrackedValue)) {
+            return;
+          }
+        }
+      });
+    } finally {
+      publication.reading = false;
+    }
+  }
 
   /// Saves the committed map while an update can still write to it.
   _ReplacementBaseline<C>? _replacementBaseline;
@@ -758,6 +847,7 @@ mixin _CollectionSignal<C extends Object> on Signal<C> {
   /// unless [copyPreviousOnNestedWrite] captured the original contents.
   /// [undoDuringWrite] restores the contents before an in-progress write
   /// so a callback can read history from the preceding write.
+  /// Set [undoUsesBacking] to false if [undo] returns a detached copy.
   /// A [_mutate] inside [mutation] on the same collection does not notify:
   /// this one notifies once for both. If [mutation] assigns a new
   /// collection, the assignment notifies. A later change to the replacement
@@ -787,6 +877,7 @@ mixin _CollectionSignal<C extends Object> on Signal<C> {
     bool Function()? slotChanged,
     bool Function(C, C)? failedResizeChanged,
     C Function(C)? undo,
+    bool undoUsesBacking = true,
     C Function(C)? undoDuringWrite,
     C? Function(C)? copyPrevious,
     C Function(C)? copyPreviousOnNestedWrite,
@@ -879,14 +970,23 @@ mixin _CollectionSignal<C extends Object> on Signal<C> {
     var changed = false;
     ({C? previous})? replacementChange;
     var changedAfterRestore = false;
-    var writeDuringRestoreCheck = false;
+    final versionBeforeCheck = _mutationVersion;
+    final commitsBeforeCheck = initialLength == null
+        ? null
+        : _internalSignal.committedChanges;
     errors.run(() {
       if (!nested) replacementChange = _changedReplacement(collection);
       if (!identical(_untrackedValue, collection)) return;
       if (restoration != null) {
-        final version = _mutationVersion;
-        changedAfterRestore = untracked(() => restoration.differs(collection));
-        writeDuringRestoreCheck = version != _mutationVersion;
+        final outerCheck = _checkingRestoration;
+        _checkingRestoration = collection;
+        try {
+          changedAfterRestore = untracked(
+            () => restoration.differs(collection),
+          );
+        } finally {
+          _checkingRestoration = outerCheck;
+        }
         if (!identical(_untrackedValue, collection)) return;
         if (changedAfterRestore || !restoration.mayCoalesce) {
           changed = changedAfterRestore;
@@ -909,6 +1009,7 @@ mixin _CollectionSignal<C extends Object> on Signal<C> {
               untracked(() => resizeCheck(collection, before)));
     });
     _suspendedUndo = outerSuspendedUndo;
+    final writeDuringCheck = versionBeforeCheck != _mutationVersion;
     if (changed || replacementChange != null) _mutationVersion++;
     if (nested) {
       if (changed) {
@@ -931,11 +1032,17 @@ mixin _CollectionSignal<C extends Object> on Signal<C> {
     } else if (changed || replacementChange != null) {
       if (replacementChange case final replacement?) {
         if (replacement.previous case final before?) _setPreviousValue(before);
-      } else if (restoration != null) {
-        // A reentrant write during the check can already have set history.
-        if (!writeDuringRestoreCheck) {
-          _setRestoredPreviousValue(restoration.previous);
+      } else if (writeDuringCheck &&
+          (restoration != null ||
+              (commitsBeforeCheck != null &&
+                  _internalSignal.committedChanges != commitsBeforeCheck))) {
+        // Keep newer snapshots. An undo can no longer reconstruct history
+        // from a backing that the outer check found had changed again.
+        if (_pendingUndo != null && _pendingUndoUsesBacking) {
+          _setRestoredPreviousValue(null);
         }
+      } else if (restoration != null) {
+        _setRestoredPreviousValue(restoration.previous);
       } else if (previous != null) {
         _setPreviousValue(previous);
       } else if (trackPreviousValue && (undo != null || copyPrevious != null)) {
@@ -945,7 +1052,14 @@ mixin _CollectionSignal<C extends Object> on Signal<C> {
         _storedPreviousValue = null;
         _hasPreviousValue = exact;
         _pendingUndo = exact ? undo : null;
+        _pendingUndoUsesBacking = undoUsesBacking;
         _pendingPreviousLength = exact ? length : null;
+      }
+      if (_checkingRestoration != null) {
+        _preserveHistoryDuringRestoreCheck(collection);
+      }
+      if (_resizePublication case final publication?) {
+        _samplePublishedLength(collection, publication);
       }
       // Separate steps, so a throwing effect does not skip the observers.
       errors
