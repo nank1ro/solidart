@@ -125,9 +125,11 @@ SolidartConfig.trackPreviousValue = false;
 
 Some point writes on collection signals save only the information needed to rebuild the previous value. The first history read can then visit all entries to build that value. `toString()` summarizes a large previous collection and can leave a large lazy snapshot pending.
 
-For `ListSignal<T>`, point resizes use bounded checks for native backings with matching type arguments and for common widened native lists, such as a `List<String>` assigned to a `ListSignal<String?>`. Other backings may require an element comparison to detect partial writes. The constructor uses `values.toList()`, which may preserve an element type narrower than `T`.
+The `ListSignal<T>(values)` constructor copies its input into a growable `List<T>`. Point resizes on that backing use bounded checks, and writes accept any value of type `T`.
 
-With history on, appending to an externally cast list may scan the whole list. The SDK uses the same cast view for native and custom lists. If the signal can own a separate list, `ListSignal<String>(jsonList.cast<String>())` copies the entries once and allows bounded appends. Assigning `signal.value = jsonList.cast<String>()` keeps the list shared.
+When `.value` is assigned a native list with a narrower element type, bounded point resizes are available for `bool`, `double`, `dynamic`, `int`, `Never`, `num`, `Object`, and `String`, including their nullable forms. Other widened lists may require a scan. For example, a `List<User>` assigned to `ListSignal<User?>` may scan before each point resize. Assign `signal.value = List<T>.of(values)` to use a separate list with the matching element type. For repeated `setAll` calls, reuse a `List<T>.of(values)` copy to make a narrower input eligible for comparison over the written range.
+
+With history on, `add`, `insert`, `removeAt`, and `removeLast` may scan the whole backing when it is an externally cast list. The SDK uses the same cast view for native and custom lists. Assigning `signal.value = jsonList.cast<String>()` keeps the list shared. For a separate list with bounded point resizes, use `ListSignal<String>(jsonList.cast<String>())` or assign `signal.value = jsonList.cast<String>().toList()`.
 
 For `fillRange`, SDK `UnmodifiableListView<T>` backings with matching element types take a path that reads no elements. Subclasses and views with narrower element types use the element comparison path. Reads that create a new object each time can report a change on that path even when a write throws.
 

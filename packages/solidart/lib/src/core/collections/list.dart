@@ -38,7 +38,7 @@ class ListSignal<E> extends Signal<List<E>>
 
     /// {@macro SignalBase.trackPreviousValue}
     super.trackPreviousValue,
-  }) : super(initialValue.toList());
+  }) : super(List<E>.of(initialValue));
 
   @override
   List<E> updateValue(List<E> Function(List<E> value) callback) {

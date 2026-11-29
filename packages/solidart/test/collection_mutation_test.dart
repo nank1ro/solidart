@@ -2480,6 +2480,39 @@ void main() {
   });
 
   group('ListSignal', () {
+    for (final history in [false, true]) {
+      test('the constructor copies a narrower list into the declared type, '
+          'history $history', () {
+        final first = _ExpectedEntry();
+        final added = _OtherEntry();
+        final input = [first];
+        final signal = ListSignal<_Entry?>(input, trackPreviousValue: history);
+        addTearDown(signal.dispose);
+
+        signal
+          ..add(added)
+          ..add(null);
+
+        expect(signal.untrackedValue, [first, added, null]);
+        expect(signal.untrackedPreviousValue, history ? [first, added] : null);
+        expect(input, [first]);
+      });
+    }
+
+    test(
+      'assigning a narrower list keeps its exact backing and type checks',
+      () {
+        final item = _ExpectedEntry();
+        final input = [item];
+        final signal = ListSignal<_Entry?>([])..value = input;
+        addTearDown(signal.dispose);
+
+        expect(() => signal.add(_OtherEntry()), throwsA(isA<TypeError>()));
+        expect(signal.untrackedValue, same(input));
+        expect(input, [item]);
+      },
+    );
+
     _Watch<List<T>> watch<T>(ListSignal<T> s) {
       addTearDown(s.dispose);
       return _Watch<List<T>>(s, List<T>.of);
@@ -8176,6 +8209,24 @@ void main() {
         expect(watch.effectReruns, 1);
       });
 
+      test('addAll accepts an external MapSignal implementation, '
+          'history $history', () {
+        final source = _ExternalAddAllSignal();
+        final target = MapSignal({'a': 0, 'b': 0}, trackPreviousValue: history);
+        addTearDown(target.dispose);
+        final watch = _Watch(target, Map<String, int>.of);
+
+        target.addAll(source);
+
+        expect(watch.calls, [
+          [
+            if (history) {'a': 0, 'b': 0} else null,
+            {'a': 0, 'b': 1},
+          ],
+        ]);
+        expect(watch.effectReruns, 1);
+      });
+
       test('addAll tracks writes made by the source replacement comparator, '
           'history $history', () {
         final raw = {'a': 0, 'b': 0};
@@ -8357,6 +8408,14 @@ class _CustomAddAllSignal extends MapSignal<String, int> {
 
   @override
   void forEach(void Function(String, int) action) => action('b', 1);
+}
+
+class _ExternalAddAllSignal extends MapView<String, int>
+    implements MapSignal<String, int> {
+  _ExternalAddAllSignal() : super({'b': 1});
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
 class _IgnoredMapWrite extends MapView<String, int> {

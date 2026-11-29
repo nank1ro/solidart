@@ -640,12 +640,15 @@ class MapSignal<K, V> extends Signal<Map<K, V>>
           ? other
           : null;
     }
-    if (!_hasValueKeys ||
-        !_isDefaultBacking(backing) ||
-        !other._hasDefaultTraversal ||
-        other._replacementBaseline != null) {
+    if (!_hasValueKeys || !_isDefaultBacking(backing)) return null;
+    try {
+      if (!other._hasDefaultTraversal) return null;
+      // ignore: avoid_catching_errors
+    } on NoSuchMethodError {
+      // An external implementation can omit the private getter.
       return null;
     }
+    if (other._replacementBaseline != null) return null;
     final node = other._internalSignal;
     final source = other._untrackedValue;
     // Reading a pending replacement can run the input's comparator. A
