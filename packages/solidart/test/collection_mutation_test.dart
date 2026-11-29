@@ -1115,6 +1115,81 @@ void main() {
   });
 
   group('lazy collection history', () {
+    test(
+      'an invalidated slot sample refreshes length before reading again',
+      () {
+        final values = [1, 2];
+        final backing = _NestedRemoveList(values, failure: false);
+        final s = ListSignal<int>([])..value = backing;
+        addTearDown(s.dispose);
+        _interruptResizeLengthSamples(
+          backing,
+          s,
+          interruptRetry: false,
+          afterWrites: () {
+            backing.onRead = (index) {
+              if (index != 1) return;
+              backing.onRead = null;
+              s[0] = 8;
+              backing
+                ..onRead = (_) {
+                  s.value = [60];
+                }
+                ..onLength = () => backing.onRead = null;
+            };
+          },
+        );
+
+        expect(s.removeAt(1), 2);
+        expect(s.untrackedValue, same(backing));
+        expect(values, [8]);
+      },
+    );
+
+    test('a nested rejected removal ignores a regenerated slot', () {
+      final backing = _RegeneratingRemovalList();
+      final s = ListSignal<_Same>([])..value = backing;
+      addTearDown(s.dispose);
+      final value = backing[0];
+      final seen = <int>[];
+      final effect = Effect(() => seen.add(s.value[0].order));
+      addTearDown(effect.dispose);
+
+      Iterable<_Same> input() sync* {
+        expect(() => s.removeAt(0), throwsUnsupportedError);
+        yield value;
+      }
+
+      s.setRange(0, 1, input());
+
+      expect(seen, [1]);
+    });
+
+    test('a nested append retries a transient final length error', () {
+      final values = [1, 2];
+      final backing = _NestedRemoveList(values, failure: false);
+      final s = ListSignal<int>([])..value = backing;
+      addTearDown(s.dispose);
+      final seen = <List<int>>[];
+      final effect = Effect(() {
+        s.value;
+        seen.add(List.of(values));
+      });
+      addTearDown(effect.dispose);
+      backing.onRemove = () => s.add(3);
+      backing.afterAdd = () {
+        backing.onLength = () => throw StateError('length unavailable');
+      };
+
+      expect(s.remove(99), isFalse);
+
+      expect(seen, [
+        [1, 2],
+        [1, 2, 3],
+      ]);
+      expect(s.untrackedPreviousValue, [1, 2]);
+    });
+
     for (final changesSlot in [false, true]) {
       test('rejected removal samples the slot after the initial length read, '
           'changed $changesSlot', () {
@@ -1289,8 +1364,228 @@ void main() {
         expect(s.untrackedPreviousValue, history ? [9, 2, 3] : null);
       });
 
+      for (final interruptLength in [false, true]) {
+        test('append retries a transient final length error, history $history, '
+            'interrupted length $interruptLength', () {
+          final values = [1, 2];
+          final backing = _ReentrantList(values);
+          final s = ListSignal<int>([], trackPreviousValue: history)
+            ..value = backing;
+          addTearDown(s.dispose);
+          final seen = <List<int>>[];
+          final effect = Effect(() {
+            s.value;
+            seen.add(List.of(values));
+          });
+          addTearDown(effect.dispose);
+          if (interruptLength) _interruptResizeLengthSamples(backing, s);
+          backing.afterAdd = () {
+            backing.onLength = () => throw StateError('length unavailable');
+          };
+
+          s.add(3);
+
+          expect(seen, [
+            [1, 2],
+            if (interruptLength) ...[
+              [7, 2],
+              [8, 2],
+              [8, 2, 3],
+            ] else
+              [1, 2, 3],
+          ]);
+          final previous = interruptLength ? [8, 2] : [1, 2];
+          expect(s.untrackedPreviousValue, history ? previous : null);
+        });
+      }
+
+      for (final replace in [false, true]) {
+        test(
+          'a successful removal recovers length after both slot reads write, '
+          'history $history, replace $replace',
+          () {
+            final values = [1, 2];
+            final backing = _NestedRemoveList(values, failure: false);
+            final replacement = [50];
+            final s = ListSignal<int>([], trackPreviousValue: history)
+              ..value = backing;
+            addTearDown(s.dispose);
+            final seen = <List<int>>[];
+            final effect = Effect(() {
+              final current = s.value;
+              seen.add(List.of(identical(current, backing) ? values : current));
+            });
+            addTearDown(effect.dispose);
+            _interruptResizeLengthSamples(
+              backing,
+              s,
+              interruptRetry: false,
+              afterWrites: () {
+                backing.onRead = (index) {
+                  if (index != 1) return;
+                  backing.onRead = null;
+                  s[0] = 8;
+                  backing.onLength = () {
+                    backing.onRead = (index) {
+                      if (index != 1) return;
+                      backing.onRead = null;
+                      s[0] = 9;
+                      if (replace) {
+                        backing.onLength = () {
+                          s.value = replacement;
+                          backing.onLength = () => s.value = [60];
+                        };
+                      }
+                    };
+                  };
+                };
+              },
+            );
+
+            expect(s.removeAt(1), 2);
+
+            expect(seen, [
+              [1, 2],
+              [7, 2],
+              [8, 2],
+              [9, 2],
+              if (replace) replacement else [9],
+            ]);
+            if (replace) {
+              expect(s.untrackedValue, same(replacement));
+            } else {
+              expect(s.untrackedHasPreviousValue, isFalse);
+            }
+          },
+        );
+      }
+
+      test('an append stops its fallback slot scan after replacement, '
+          'history $history', () {
+        final values = [1, 2];
+        final replacement = [50];
+        final backing = _ReentrantList(values);
+        final s = ListSignal<int>([], trackPreviousValue: history)
+          ..value = backing;
+        addTearDown(s.dispose);
+        backing.afterAdd = () {
+          backing.onLength = () {
+            backing.onLength = () => throw StateError('length unavailable');
+            throw StateError('length unavailable');
+          };
+          backing.onRead = (index) {
+            if (index != 0) return;
+            backing.onRead = null;
+            s.value = replacement;
+            backing.onRead = (_) => s.value = [60];
+          };
+        };
+
+        s.add(3);
+
+        expect(s.untrackedValue, same(replacement));
+      });
+
+      test('removal stops sampling its target after a replacement, '
+          'history $history', () {
+        final backing = _NestedRemoveList([1, 2], failure: false);
+        final replacement = [50];
+        final s = ListSignal<int>([], trackPreviousValue: history)
+          ..value = backing;
+        addTearDown(s.dispose);
+        _interruptResizeLengthSamples(
+          backing,
+          s,
+          interruptRetry: false,
+          afterWrites: () {
+            backing.onRead = (index) {
+              if (index != 1) return;
+              backing.onRead = null;
+              s.value = replacement;
+              backing
+                ..onRead = (_) {
+                  s.value = [60];
+                }
+                ..onLength = () => s.value = [70];
+            };
+          },
+        );
+
+        expect(s.removeAt(1), 2);
+        expect(s.untrackedValue, same(replacement));
+      });
+
+      for (final interrupted in [false, true]) {
+        test('failed removal detects a shift after a transient slot read '
+            'error, history $history, interrupted $interrupted', () {
+          final values = [1, 2];
+          final backing = _RejectingRemovalList(values, changesSlot: true);
+          final s = ListSignal<int>([], trackPreviousValue: history)
+            ..value = backing;
+          addTearDown(s.dispose);
+          final seen = <List<int>>[];
+          final effect = Effect(() {
+            s.value;
+            seen.add(List.of(values));
+          });
+          addTearDown(effect.dispose);
+          if (interrupted) _interruptResizeLengthSamples(backing, s);
+          backing.afterRemoveAt = () {
+            var targetReads = 0;
+            backing.onRead = (index) {
+              if (index == 1 && ++targetReads == 2) {
+                throw StateError('slot unavailable');
+              }
+            };
+          };
+
+          expect(() => s.removeAt(1), throwsA(same(backing.error)));
+          expect(seen, [
+            [1, 2],
+            if (interrupted) ...[
+              [7, 2],
+              [8, 2],
+              [8, 9],
+            ] else
+              [1, 9],
+          ]);
+        });
+      }
+
+      test('a rejected removal stops checking slots after replacement, '
+          'history $history', () {
+        final values = [1, 2];
+        final replacement = [50];
+        final backing = _RejectingRemovalList(values, changesSlot: true);
+        final s = ListSignal<int>([], trackPreviousValue: history)
+          ..value = backing;
+        addTearDown(s.dispose);
+        final seen = <List<int>>[];
+        final effect = Effect(() {
+          final current = s.value;
+          seen.add(List.of(identical(current, backing) ? values : current));
+        });
+        addTearDown(effect.dispose);
+        backing.afterRemoveAt = () {
+          backing.onRead = (index) {
+            if (index != 1) return;
+            backing.onRead = null;
+            s.value = replacement;
+            backing.onRead = (_) => s.value = [60];
+          };
+        };
+
+        expect(() => s.removeAt(1), throwsA(same(backing.error)));
+
+        expect(s.untrackedValue, same(replacement));
+        expect(seen, [
+          [1, 2],
+          replacement,
+        ]);
+      });
+
       test(
-        'append retries a transient final length error, history $history',
+        'an append proceeds after a failed snapshot retry, history $history',
         () {
           final values = [1, 2];
           final backing = _ReentrantList(values);
@@ -1303,8 +1598,10 @@ void main() {
             seen.add(List.of(values));
           });
           addTearDown(effect.dispose);
-          _interruptResizeLengthSamples(backing, s);
-          backing.afterAdd = () {
+          backing.onRead = (index) {
+            if (index != 1) return;
+            backing.onRead = null;
+            s[0] = 7;
             backing.onLength = () => throw StateError('length unavailable');
           };
 
@@ -1313,12 +1610,28 @@ void main() {
           expect(seen, [
             [1, 2],
             [7, 2],
-            [8, 2],
-            [8, 2, 3],
+            [7, 2, 3],
           ]);
-          expect(s.untrackedPreviousValue, history ? [8, 2] : null);
+          expect(s.untrackedHasPreviousValue, isFalse);
         },
       );
+
+      test('a rejected removal ignores an unrelated regenerated identity, '
+          'history $history', () {
+        final backing = _RegeneratingRemovalList();
+        final s = ListSignal<_Same>([], trackPreviousValue: history)
+          ..value = backing;
+        addTearDown(s.dispose);
+        s[0] = _Same(7);
+        final seen = <int>[];
+        final effect = Effect(() => seen.add(s.value[0].order));
+        addTearDown(effect.dispose);
+
+        expect(() => s.removeAt(0), throwsUnsupportedError);
+
+        expect(seen, [7]);
+        expect(s.untrackedPreviousValue?.first.order, history ? 1 : null);
+      });
 
       for (final append in [false, true]) {
         test('a resize recovers after two interrupted length samples, '
