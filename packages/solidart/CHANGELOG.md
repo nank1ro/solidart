@@ -1,5 +1,6 @@
 ## 3.0.0-dev.6
 
+- **PERF**: With `devToolsEnabled`, signals build DevTools events only while a DevTools client listens to the Extension stream. Without one, they no longer read history or serialize values ([#211](https://github.com/nank1ro/solidart/issues/211)).
 - **FIX**: An in-place change releases a replaced backing collection once it is no longer needed for history, including when the last subscriber leaves during a batch ([#211](https://github.com/nank1ro/solidart/issues/211)).
 - **FIX**: When a `MapSignal.update` callback replaces a map with `equals: true` inside a batch, the write to the outgoing map no longer hides the replacement from effects. A batch that restores equal contents still skips the notification ([#208](https://github.com/nank1ro/solidart/issues/208)).
 

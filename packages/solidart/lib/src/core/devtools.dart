@@ -20,6 +20,12 @@ var _devToolsEventDepth = 0;
 
 bool get _isBuildingDevToolsEvent => _devToolsEventDepth > 0;
 
+// Events are built only while a DevTools client listens to the Extension
+// stream, because `postEvent` drops them otherwise. On the web, DDC reports
+// a listener while a debugger is attached; dart2js never has one.
+bool get _devToolsListening =>
+    SolidartConfig.devToolsEnabled && dev.extensionStreamHasListener;
+
 dynamic _toJson(Object? obj) {
   try {
     return jsonEncode(obj);
@@ -58,7 +64,7 @@ extension DevToolsExt<T> on SignalBase<T> {
         errors.run(() => obs.didUpdateSignal(this));
       }
     }
-    if (!SolidartConfig.devToolsEnabled) return;
+    if (!_devToolsListening) return;
     errors.run(
       () => _notifyDevToolsAboutSignal(
         this,
@@ -72,7 +78,7 @@ extension DevToolsExt<T> on SignalBase<T> {
     for (final obs in SolidartConfig.observers) {
       errors.run(() => obs.didDisposeSignal(this));
     }
-    if (!SolidartConfig.devToolsEnabled) return;
+    if (!_devToolsListening) return;
     errors.run(
       () => _notifyDevToolsAboutSignal(
         this,
@@ -86,7 +92,7 @@ void _notifyDevToolsAboutSignal(
   SignalBase<dynamic> signal, {
   required DevToolsEventType eventType,
 }) {
-  if (!SolidartConfig.devToolsEnabled) return;
+  if (!_devToolsListening) return;
   // Keep event reads out of the active effect or computed.
   _devToolsEventDepth++;
   try {
