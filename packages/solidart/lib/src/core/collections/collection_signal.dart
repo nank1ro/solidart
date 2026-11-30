@@ -34,6 +34,21 @@ typedef _CopyReplacementFrom<C> = C Function(
   Map<Object?, _ReplacementSlot>?,
 );
 
+enum _ReplacementWrite {
+  immediate,
+  equivalent(keepsBulkVersion: true),
+  deferred(isDeferred: true),
+  deferredPoint(isDeferred: true, keepsBulkVersion: true);
+
+  const _ReplacementWrite({
+    this.isDeferred = false,
+    this.keepsBulkVersion = false,
+  });
+
+  final bool isDeferred;
+  final bool keepsBulkVersion;
+}
+
 class _ReplacementObservation<C extends Object> {
   _ReplacementObservation.full(this.snapshot) : slots = null;
   _ReplacementObservation.slots(this.slots) : snapshot = null;
@@ -684,13 +699,14 @@ mixin _CollectionSignal<C extends Object> on Signal<C> {
     if (identical(_pendingUndo, undo)) _setRestoredPreviousValue(null);
   }
 
-  bool Function(C, C)? get _restoredContentsDiffer => null;
-
   ({C? previous, bool Function(C) differs})? _captureRestoredContents(
     C collection,
+  ) => null;
+
+  ({C previous, bool Function(C) differs}) _copyRestoredContents(
+    C collection,
+    bool Function(C, C) differs,
   ) {
-    final differs = _restoredContentsDiffer;
-    if (differs == null) return null;
     final snapshot = _copyPrevious(collection);
     return (previous: snapshot, differs: (value) => differs(value, snapshot));
   }
@@ -887,9 +903,7 @@ mixin _CollectionSignal<C extends Object> on Signal<C> {
     _CopyReplacement<C>? copyOriginalReplacementBaseline,
     int Function(int)? bulkVersion,
     _ReplacementSlot? replacementSlot,
-    bool deferReplacementWrite = false,
-    bool equivalentReplacementWrite = false,
-    bool keepBulkVersion = false,
+    _ReplacementWrite replacementWrite = _ReplacementWrite.immediate,
     bool comparesAllElements = false,
   }) {
     final collection = backing ?? _untrackedValue;
@@ -897,11 +911,11 @@ mixin _CollectionSignal<C extends Object> on Signal<C> {
     final nested = identical(collection, outer);
     final outerBaseline = _replacementBaseline;
     if (nested) _capturePreviousForNestedWrite(collection);
-    if (nested && !deferReplacementWrite) {
+    if (nested && !replacementWrite.isDeferred) {
       _rememberReplacementWrite(
         collection,
         replacementSlot,
-        equivalent: equivalentReplacementWrite,
+        equivalent: replacementWrite == _ReplacementWrite.equivalent,
       );
     }
     final length = initialLength == null
@@ -948,7 +962,10 @@ mixin _CollectionSignal<C extends Object> on Signal<C> {
     late final R result;
     final errors = _FirstError()
       ..run(() {
-        result = nested && outerBaseline != null && !keepBulkVersion
+        result =
+            nested &&
+                outerBaseline != null &&
+                !replacementWrite.keepsBulkVersion
             ? outerBaseline.runNested(mutation, collection, readBulkVersion)
             : mutation(collection);
       });
@@ -1090,7 +1107,8 @@ mixin _CollectionSignal<C extends Object> on Signal<C> {
           slotChanged: slotChanged,
           undo: undo,
           replacementSlot: replacementSlot,
-          equivalentReplacementWrite: equivalentReplacementWrite,
-          keepBulkVersion: equivalentReplacementWrite,
+          replacementWrite: equivalentReplacementWrite
+              ? _ReplacementWrite.equivalent
+              : _ReplacementWrite.immediate,
         );
 }

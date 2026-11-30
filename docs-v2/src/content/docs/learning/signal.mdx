@@ -121,28 +121,6 @@ SolidartConfig.trackPreviousValue = false;
 // do it before runApp()
 ```
 
-### Collection history
-
-Some point writes on collection signals save only the information needed to rebuild the previous value. The first history read can then visit all entries to build that value. `toString()` summarizes a large previous collection and can leave a large lazy snapshot pending.
-
-The `ListSignal<T>(values)` constructor copies its input into a growable `List<T>`. Point resizes on that backing use bounded checks, and writes accept any value of type `T`.
-
-When `.value` is assigned a native list with a narrower element type, bounded point resizes are available for `bool`, `double`, `dynamic`, `int`, `Never`, `num`, `Object`, and `String`, including their nullable forms. Other widened lists may require a scan. For example, a `List<User>` assigned to `ListSignal<User?>` may scan before each point resize. Assign `signal.value = List<T>.of(values)` to use a separate list with the matching element type. For repeated `setAll` calls, reuse a `List<T>.of(values)` copy to make a narrower input eligible for comparison over the written range.
-
-With history on, `add`, `insert`, `removeAt`, and `removeLast` may scan the whole backing when it is an externally cast list. The SDK uses the same cast view for native and custom lists. Assigning `signal.value = jsonList.cast<String>()` keeps the list shared. For a separate list with bounded point resizes, use `ListSignal<String>(jsonList.cast<String>())` or assign `signal.value = jsonList.cast<String>().toList()`.
-
-For `fillRange`, SDK `UnmodifiableListView<T>` backings with matching element types take a path that reads no elements. Subclasses and views with narrower element types use the element comparison path. Reads that create a new object each time can report a change on that path even when a write throws.
-
-With history off, point resizes on SDK cast views from `Object`, `Object?`, `dynamic`, `num`, or `num?` to `T` check the length and nested writes. This lets the backing operation proceed without reading existing elements. For a custom backing, the signal can keep an earlier snapshot when a replacement and restoration coalesce without notifying. If a custom getter interrupts an observation, the signal can retry or compare a stable length or removal slot when a full comparison is unavailable. The checks use a bounded number of attempts. Changes these checks cannot observe may escape detection.
-
-A resize check can cause an extra notification if a custom getter publishes an update and a getter or an effect also writes directly to the backing list. This includes direct writes during length sampling. The signal checks the final contents because it cannot verify what each effect read.
-
-`MapSignal.addAll` can run when an SDK cast map has entries that its public type cannot read. Use `MapSignal.cast` on a standard Dart hash map or sorted map to keep recovery available for any source key or value type, including your own classes. Recovery also works after another `MapSignal.cast` on that view. For views cast outside Solidart, recovery covers source keys and values typed as the destination type, its nullable form, `Object`, `Object?`, `dynamic`, `num`, or `num?`, and source values typed as `Pattern`. If the write changes the map and its prior contents cannot be copied, the change has no previous value. An empty input view may still require a destination snapshot because the backing map controls when it reads the input.
-
-On the Dart VM, a map or set can keep storage from entries you deleted. A history copy may visit that storage even when the collection now holds few entries. A lazy snapshot after an insertion rebuilds a compact table. That can hash the live keys or elements again. Keep their equality and hash codes stable while they belong to the collection. A hash callback that throws can also make a history read throw.
-
-With `equals: true`, assigning a replacement can compare the collections again when the reactive update commits. The second comparison sees changes to their contents between assignment and commit, including during a batch.
-
 ## Await until a condition is met
 
 You can use the `until` method to wait for a signal to meet a specific condition:

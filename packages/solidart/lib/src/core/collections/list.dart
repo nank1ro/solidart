@@ -2,6 +2,8 @@ part of '../core.dart';
 
 enum _ListBacking { plain, typed, unmodifiable, opaque }
 
+typedef _ListSnapshot = ({List<Object?> slots, bool readable, int version});
+
 /// {@template list-signal}
 /// `ListSignal` makes easier interacting with lists in a reactive context.
 ///
@@ -906,27 +908,25 @@ class ListSignal<E> extends Signal<List<E>>
   List<E> _copyPrevious(List<E> list) => List<E>.of(list);
 
   @override
-  bool Function(List<E>, List<E>) get _restoredContentsDiffer =>
-      _elementsDiffer;
-
-  @override
   ({List<E>? previous, bool Function(List<E>) differs})?
   _captureRestoredContents(
     List<E> collection,
   ) {
     if (_backingOf(collection) != _ListBacking.opaque) {
-      return super._captureRestoredContents(collection);
+      return _copyRestoredContents(collection, _elementsDiffer);
     }
     // Keep readable slots and retry once if the copy fails or is interrupted.
     for (var attempt = 0; attempt < 2; attempt++) {
-      final version = _mutationVersion;
       try {
-        final (before, readable) = _saveResize(collection);
-        if (version != _mutationVersion) continue;
+        final snapshot = _saveResize(collection);
+        if (snapshot.version != _mutationVersion) continue;
         return (
-          previous: readable ? before.cast<E>() : null,
-          differs: (list) =>
-              _guardedResizeSnapshotDiffers(list, before, afterRestore: true),
+          previous: snapshot.readable ? snapshot.slots.cast<E>() : null,
+          differs: (list) => _guardedResizeSnapshotDiffers(
+            list,
+            snapshot.slots,
+            afterRestore: true,
+          ),
         );
       } on Object {
         // The restoration can proceed without this optional snapshot.
@@ -1171,37 +1171,30 @@ class ListSignal<E> extends Signal<List<E>>
     }
     // A custom resize can change any slot. Share the snapshot between the
     // change check and the history reads during and after the write.
-    var version = _mutationVersion;
-    var (before, readable) = untracked(() => _saveResize(list));
-    if (version != _mutationVersion && isCurrentBacking()) {
-      final retryVersion = _mutationVersion;
+    var snapshot = untracked(() => _saveResize(list));
+    if (snapshot.version != _mutationVersion && isCurrentBacking()) {
       try {
-        (before, readable) = untracked(() => _saveResize(list));
-        version = retryVersion;
+        snapshot = untracked(() => _saveResize(list));
       } on Object {
         // Keep the original sample's stale version if the retry fails.
       }
     }
-    var originalSnapshot = before;
-    var originalSnapshotVersion = version;
-    final snapshotWasValid = version == _mutationVersion;
+    var baseline = snapshot;
+    final snapshotWasValid = baseline.version == _mutationVersion;
     var pendingAtSnapshot = signal.pendingValue;
     var committedAtSnapshot = signal.committedChanges;
     // Check for writes during a length read without subscribing the caller.
     int? readLength() => untracked(() {
-      if (!isCurrentBacking()) return null;
       try {
-        final version = _mutationVersion;
-        final length = list.length;
-        if (version == _mutationVersion) return length;
-        if (!isCurrentBacking()) return null;
-
-        final retryVersion = _mutationVersion;
-        final retry = list.length;
-        return retryVersion == _mutationVersion ? retry : null;
+        for (var attempt = 0; attempt < 2 && isCurrentBacking(); attempt++) {
+          final version = _mutationVersion;
+          final length = list.length;
+          if (version == _mutationVersion) return length;
+        }
       } on Object {
-        return null;
+        // A failed length read does not prevent the resize.
       }
+      return null;
     });
 
     bool Function()? sampleRemovalSlot(int removalIndex) {
@@ -1246,7 +1239,7 @@ class ListSignal<E> extends Signal<List<E>>
     final interrupted = length == null;
     int? slotVersion;
     bool Function()? failedSlotChanged;
-    if (originalSnapshotVersion != _mutationVersion &&
+    if (baseline.version != _mutationVersion &&
         removalIndex != null &&
         isCurrentBacking()) {
       slotVersion = _mutationVersion;
@@ -1269,23 +1262,21 @@ class ListSignal<E> extends Signal<List<E>>
       // A published replacement also needs a new baseline for comparison.
       final recoveryVersion = _mutationVersion;
       try {
-        final snapshot =
+        final recovered =
             (trackPreviousValue || replacementPublished) &&
-                version != _mutationVersion
+                snapshot.version != _mutationVersion
             ? untracked(() => _saveResize(list))
             : null;
-        if (snapshot != null && recoveryVersion == _mutationVersion) {
-          version = recoveryVersion;
-          (before, readable) = snapshot;
+        if (recovered != null && recovered.version == _mutationVersion) {
+          snapshot = recovered;
           if (replacementPublished) {
-            originalSnapshot = before;
-            originalSnapshotVersion = version;
+            baseline = recovered;
             pendingAtSnapshot = signal.pendingValue;
             committedAtSnapshot = signal.committedChanges;
           }
         }
-        if (version == _mutationVersion) {
-          length = before.length;
+        if (snapshot.version == _mutationVersion) {
+          length = snapshot.slots.length;
         }
         length =
             readLength() ??
@@ -1296,7 +1287,7 @@ class ListSignal<E> extends Signal<List<E>>
       }
     }
     if (removalIndex != null &&
-        originalSnapshotVersion != _mutationVersion &&
+        baseline.version != _mutationVersion &&
         (slotVersion != _mutationVersion ||
             (recoverLength && failedSlotChanged == null)) &&
         isCurrentBacking()) {
@@ -1305,13 +1296,15 @@ class ListSignal<E> extends Signal<List<E>>
       failedSlotChanged = sampleRemovalSlot(removalIndex);
       if (retryVersion != _mutationVersion) length = readLength();
     }
-    List<E> restorePrevious(List<E> _) => before.cast<E>();
+    List<E> restorePrevious(List<E> _) => snapshot.slots.cast<E>();
     final restore =
-        trackPreviousValue && readable && version == _mutationVersion
+        trackPreviousValue &&
+            snapshot.readable &&
+            snapshot.version == _mutationVersion
         ? restorePrevious
         : null;
     final snapshotSample = (
-      version: originalSnapshotVersion,
+      version: baseline.version,
       committedChanges: signal.committedChanges,
     );
     bool snapshotChanged({bool failed = false}) => _compareResize(
@@ -1319,8 +1312,8 @@ class ListSignal<E> extends Signal<List<E>>
       (version) => _rangeChanged(
         list,
         0,
-        originalSnapshot.length,
-        originalSnapshot,
+        baseline.slots.length,
+        baseline.slots,
         0,
         observation: (version: version, confirmSlots: failed),
       ),
@@ -1333,12 +1326,10 @@ class ListSignal<E> extends Signal<List<E>>
     final assignmentsCoalesced =
         !identical(pendingAtSnapshot, signal.pendingValue) &&
         signal.committedChanges == committedAtSnapshot;
-    final check =
-        originalSnapshotVersion == _mutationVersion ||
-            (snapshotWasValid && (detached || assignmentsCoalesced))
-        ? snapshotChanged
-        : null;
-    if (check != null) {
+    final compareSnapshot =
+        baseline.version == _mutationVersion ||
+        (snapshotWasValid && (detached || assignmentsCoalesced));
+    if (compareSnapshot) {
       final targetSlotChanged = failedSlotChanged;
       failedSlotChanged = () =>
           snapshotChanged(failed: true) || (targetSlotChanged?.call() ?? false);
@@ -1351,7 +1342,7 @@ class ListSignal<E> extends Signal<List<E>>
         version: _mutationVersion,
         committedChanges: signal.committedChanges,
       );
-      length = before.length;
+      length = snapshot.slots.length;
       checkLength = (previousLength) =>
           _resizeLengthDiffers(list, previousLength, sample: sample);
     }
@@ -1362,7 +1353,7 @@ class ListSignal<E> extends Signal<List<E>>
       undo: restore,
       undoUsesBacking: false,
       copyPrevious: restore == null ? (_) => null : null,
-      slotChanged: checkOnSuccess ? check : null,
+      slotChanged: checkOnSuccess && compareSnapshot ? snapshotChanged : null,
       failedSlotChanged: failedSlotChanged,
       undoDuringWrite: restore,
       copyPreviousOnNestedWrite: savePreviousOnNestedWrite ? restore : null,
@@ -1555,7 +1546,7 @@ class ListSignal<E> extends Signal<List<E>>
         : null;
   }
 
-  (List<Object?>, bool) _saveResize(List<E> list) {
+  _ListSnapshot _saveResize(List<E> list) {
     final version = _mutationVersion;
     final length = list.length;
     final before = List<Object?>.filled(length, null, growable: true);
@@ -1580,7 +1571,7 @@ class ListSignal<E> extends Signal<List<E>>
       if (identical(value, _unreadable)) readable = false;
       before[index] = value;
     }
-    return (before, readable);
+    return (slots: before, readable: readable, version: version);
   }
 
   /// Whether a slot of `list` from [start] differs from [before], where

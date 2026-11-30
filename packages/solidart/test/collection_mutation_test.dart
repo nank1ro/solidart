@@ -35,6 +35,23 @@ class _Watch<T> {
   int get effectReruns => _effectRuns - 1;
 }
 
+ListSignal<E> _signalWithBacking<E>(
+  List<E> backing, {
+  bool? trackPreviousValue,
+}) {
+  final signal = ListSignal<E>([], trackPreviousValue: trackPreviousValue)
+    ..value = backing;
+  addTearDown(signal.dispose);
+  return signal;
+}
+
+List<T> _recordEffect<T>(T Function() read) {
+  final seen = <T>[];
+  final effect = Effect(() => seen.add(read()));
+  addTearDown(effect.dispose);
+  return seen;
+}
+
 /// Equal to every other `_Same`: only `identical` tells two of them apart.
 class _Same {
   _Same(this.order);
@@ -1153,14 +1170,11 @@ void main() {
     test('a coalesced removeWhere rejection ignores unavailable reads', () {
       final values = [1, 2];
       final backing = _ReentrantList(values);
-      final s = ListSignal<int>([], trackPreviousValue: false)..value = backing;
-      addTearDown(s.dispose);
-      final seen = <List<int>>[];
-      final effect = Effect(() {
+      final s = _signalWithBacking(backing, trackPreviousValue: false);
+      final seen = _recordEffect(() {
         s.value;
-        seen.add(List.of(values));
+        return List.of(values);
       });
-      addTearDown(effect.dispose);
       final error = UnsupportedError('removal rejected');
 
       expect(
@@ -1192,9 +1206,7 @@ void main() {
         test('append reports after a coalesced backing restoration, '
             'history $history, computed $computed', () {
           final backing = _ReentrantList([1, 2]);
-          final s = ListSignal<int>([], trackPreviousValue: history)
-            ..value = backing;
-          addTearDown(s.dispose);
+          final s = _signalWithBacking(backing, trackPreviousValue: history);
           final length = Computed(() => s.value.length);
           addTearDown(length.dispose);
           final seen = <int>[];
@@ -1237,15 +1249,11 @@ void main() {
             values,
             changesSlot: changesSlot,
           );
-          final s = ListSignal<int>([], trackPreviousValue: history)
-            ..value = backing;
-          addTearDown(s.dispose);
-          final seen = <List<int>>[];
-          final effect = Effect(() {
+          final s = _signalWithBacking(backing, trackPreviousValue: history);
+          final seen = _recordEffect(() {
             s.value;
-            seen.add(List.of(values));
+            return List.of(values);
           });
-          addTearDown(effect.dispose);
           void restore() {
             s
               ..value = [50]
@@ -1276,15 +1284,11 @@ void main() {
           'history $history', () {
         final values = [1, 2];
         final backing = _ReentrantList(values);
-        final s = ListSignal<int>([], trackPreviousValue: history)
-          ..value = backing;
-        addTearDown(s.dispose);
-        final seen = <List<int>>[];
-        final effect = Effect(() {
+        final s = _signalWithBacking(backing, trackPreviousValue: history);
+        final seen = _recordEffect(() {
           s.value;
-          seen.add(List.of(values));
+          return List.of(values);
         });
-        addTearDown(effect.dispose);
         backing.afterAdd = () => backing.onLength = () => s[0] = 7;
 
         s.add(3);
@@ -1306,14 +1310,10 @@ void main() {
             'nested point write $nestedPointWrite', () {
           final values = [1, 2];
           final backing = _ReentrantList(values);
-          final s = ListSignal<int>([], trackPreviousValue: history)
-            ..value = backing;
-          addTearDown(s.dispose);
+          final s = _signalWithBacking(backing, trackPreviousValue: history);
           final length = Computed(() => s.value.length);
           addTearDown(length.dispose);
-          final seen = <int>[];
-          final effect = Effect(() => seen.add(length.value));
-          addTearDown(effect.dispose);
+          final seen = _recordEffect<int>(() => length.value);
           backing.afterAdd = () => backing.onLength = () {
             if (nestedResize) {
               backing.afterAdd = nestedPointWrite
@@ -1348,9 +1348,7 @@ void main() {
           'history $history', () {
         final raw = <Object>['bad', 2];
         final backing = _RejectingCastResize(raw, null);
-        final s = ListSignal<int>([], trackPreviousValue: history)
-          ..value = backing;
-        addTearDown(s.dispose);
+        final s = _signalWithBacking(backing, trackPreviousValue: history);
         final seen = <Object>[];
         final effect = Effect(() {
           s.value;
@@ -1372,9 +1370,7 @@ void main() {
             final slotIndex = index ?? 1;
             final raw = <Object>[1, 2]..[slotIndex] = 'bad';
             final backing = _RejectingCastResize(raw, index);
-            final s = ListSignal<int>([], trackPreviousValue: history)
-              ..value = backing;
-            addTearDown(s.dispose);
+            final s = _signalWithBacking(backing, trackPreviousValue: history);
             final slot = Computed<int?>(() {
               try {
                 return s.value[slotIndex];
@@ -1384,9 +1380,7 @@ void main() {
               }
             });
             addTearDown(slot.dispose);
-            final seen = <int?>[];
-            final effect = Effect(() => seen.add(slot.value));
-            addTearDown(effect.dispose);
+            final seen = _recordEffect<int?>(() => slot.value);
 
             expect(() => operation.value(s), throwsA(same(backing.error)));
 
@@ -1404,12 +1398,8 @@ void main() {
             'history $history, changes again $changesAgain', () {
           final values = [1, 2];
           final backing = _StaleLengthRemovalList(values);
-          final s = ListSignal<int>([], trackPreviousValue: history)
-            ..value = backing;
-          addTearDown(s.dispose);
-          final seen = <int>[];
-          final effect = Effect(() => seen.add(s.value.length));
-          addTearDown(effect.dispose);
+          final s = _signalWithBacking(backing, trackPreviousValue: history);
+          final seen = _recordEffect<int>(() => s.value.length);
           backing.afterAdd = () => backing.onLength = () {
             backing.afterAdd = null;
             s.add(4);
@@ -1434,14 +1424,10 @@ void main() {
           () {
             final values = [1, 2];
             final backing = _StaleLengthRemovalList(values);
-            final s = ListSignal<int>([], trackPreviousValue: history)
-              ..value = backing;
-            addTearDown(s.dispose);
+            final s = _signalWithBacking(backing, trackPreviousValue: history);
             final length = Computed(() => s.value.length);
             addTearDown(length.dispose);
-            final seen = <int>[];
-            final effect = Effect(() => seen.add(length.value));
-            addTearDown(effect.dispose);
+            final seen = _recordEffect<int>(() => length.value);
             backing.afterAdd = () => backing.onLength = () {
               if (scenario == 'publication length read runs another write') {
                 backing.onWrite = () => backing.onRead = (_) {
@@ -1489,9 +1475,7 @@ void main() {
         () {
           final values = [1, 2];
           final backing = _StaleLengthRemovalList(values);
-          final s = ListSignal<int>([], trackPreviousValue: history)
-            ..value = backing;
-          addTearDown(s.dispose);
+          final s = _signalWithBacking(backing, trackPreviousValue: history);
           final length = Computed(() => s.value.length);
           addTearDown(length.dispose);
           final seen = <int>[];
@@ -1513,9 +1497,7 @@ void main() {
           'history $history', () {
         final values = [1, 2];
         final backing = _ReentrantList(values);
-        final s = ListSignal<int>([], trackPreviousValue: history)
-          ..value = backing;
-        addTearDown(s.dispose);
+        final s = _signalWithBacking(backing, trackPreviousValue: history);
         final seen = <int>[];
         final effect = Effect(() {
           s.value;
@@ -1545,9 +1527,7 @@ void main() {
           () {
             final values = [1, 2];
             final backing = _StaleLengthRemovalList(values);
-            final s = ListSignal<int>([], trackPreviousValue: history)
-              ..value = backing;
-            addTearDown(s.dispose);
+            final s = _signalWithBacking(backing, trackPreviousValue: history);
             final seen = <int>[];
             final effect = Effect(() {
               final value = s.value;
@@ -1589,15 +1569,11 @@ void main() {
           final backing = reject
               ? _RejectingRemovalList(values, changesSlot: true)
               : _ReentrantList(values);
-          final s = ListSignal<int>([], trackPreviousValue: history)
-            ..value = backing;
-          addTearDown(s.dispose);
-          final seen = <List<int>>[];
-          final effect = Effect(() {
+          final s = _signalWithBacking(backing, trackPreviousValue: history);
+          final seen = _recordEffect(() {
             final current = s.value;
-            seen.add(List.of(identical(current, backing) ? values : current));
+            return List.of(identical(current, backing) ? values : current);
           });
-          addTearDown(effect.dispose);
 
           void restoreOnLength() {
             backing.onLength = () {
@@ -1629,15 +1605,11 @@ void main() {
         final values = [1, 2];
         final intermediate = [50];
         final backing = _RejectingRemovalList(values, changesSlot: false);
-        final s = ListSignal<int>([], trackPreviousValue: history)
-          ..value = backing;
-        addTearDown(s.dispose);
-        final seen = <List<int>>[];
-        final effect = Effect(() {
+        final s = _signalWithBacking(backing, trackPreviousValue: history);
+        final seen = _recordEffect(() {
           s.value;
-          seen.add(List.of(values));
+          return List.of(values);
         });
-        addTearDown(effect.dispose);
         backing.afterRemoveAt = () {
           backing.onLength = () {
             s
@@ -1670,15 +1642,11 @@ void main() {
           final values = [1, 2];
           final intermediate = [50];
           final backing = _ReentrantList(values);
-          final s = ListSignal<int>([], trackPreviousValue: history)
-            ..value = backing;
-          addTearDown(s.dispose);
-          final seen = <List<int>>[];
-          final effect = Effect(() {
+          final s = _signalWithBacking(backing, trackPreviousValue: history);
+          final seen = _recordEffect(() {
             final current = s.value;
-            seen.add(List.of(identical(current, backing) ? values : current));
+            return List.of(identical(current, backing) ? values : current);
           });
-          addTearDown(effect.dispose);
           backing.onRead = (index) {
             if (index != 1) return;
             backing
@@ -1733,16 +1701,12 @@ void main() {
             values,
             changesSlot: !restoreDuringSample,
           );
-          final s = ListSignal<int>([], trackPreviousValue: history)
-            ..value = backing;
-          addTearDown(s.dispose);
+          final s = _signalWithBacking(backing, trackPreviousValue: history);
           final changedSlot = Computed(
             () => restoreDuringSample ? s.value.first : s.value.last,
           );
           addTearDown(changedSlot.dispose);
-          final seen = <int>[];
-          final effect = Effect(() => seen.add(changedSlot.value));
-          addTearDown(effect.dispose);
+          final seen = _recordEffect<int>(() => changedSlot.value);
           backing
             ..onRead = (index) {
               if (index != 1) return;
@@ -1779,12 +1743,8 @@ void main() {
       test('a readable removal target supplements an incomplete snapshot, '
           'history $history', () {
         final backing = _RejectingRemovalList([1, 2], changesSlot: true);
-        final s = ListSignal<int>([], trackPreviousValue: history)
-          ..value = backing;
-        addTearDown(s.dispose);
-        final seen = <int>[];
-        final effect = Effect(() => seen.add(s.value[1]));
-        addTearDown(effect.dispose);
+        final s = _signalWithBacking(backing, trackPreviousValue: history);
+        final seen = _recordEffect<int>(() => s.value[1]);
         var targetReads = 0;
         backing.onRead = (index) {
           if (index != 1) return;
@@ -1807,15 +1767,11 @@ void main() {
           'history $history', () {
         final values = [1, 2];
         final backing = _ReentrantList(values);
-        final s = ListSignal<int>([], trackPreviousValue: history)
-          ..value = backing;
-        addTearDown(s.dispose);
-        final seen = <List<int>>[];
-        final effect = Effect(() {
+        final s = _signalWithBacking(backing, trackPreviousValue: history);
+        final seen = _recordEffect(() {
           s.value;
-          seen.add(List.of(values));
+          return List.of(values);
         });
-        addTearDown(effect.dispose);
         final error = UnsupportedError('append rejected');
         backing.beforeAdd = () {
           backing.onRead = (index) {
@@ -1835,15 +1791,11 @@ void main() {
           final values = [1, 2];
           final intermediate = [50];
           final backing = _ReentrantList(values);
-          final s = ListSignal<int>([], trackPreviousValue: history)
-            ..value = backing;
-          addTearDown(s.dispose);
-          final seen = <List<int>>[];
-          final effect = Effect(() {
+          final s = _signalWithBacking(backing, trackPreviousValue: history);
+          final seen = _recordEffect(() {
             s.value;
-            seen.add(List.of(values));
+            return List.of(values);
           });
-          addTearDown(effect.dispose);
           backing.afterAdd = () {
             values.removeLast();
             if (changesSlot) values[0] = 9;
@@ -1878,15 +1830,11 @@ void main() {
             'history $history, notify during length $notifyDuringLength', () {
           final values = [1, 2];
           final backing = _RejectingRemovalList(values, changesSlot: false);
-          final s = ListSignal<int>([], trackPreviousValue: history)
-            ..value = backing;
-          addTearDown(s.dispose);
-          final seen = <List<int>>[];
-          final effect = Effect(() {
+          final s = _signalWithBacking(backing, trackPreviousValue: history);
+          final seen = _recordEffect(() {
             final current = s.value;
-            seen.add(List.of(identical(current, backing) ? values : current));
+            return List.of(identical(current, backing) ? values : current);
           });
-          addTearDown(effect.dispose);
           void notifyThenWrite() {
             s.notifyListeners();
             values[0] = 8;
@@ -1924,14 +1872,10 @@ void main() {
           'history $history', () {
         final values = [1, 2];
         final backing = _RejectingRemovalList(values, changesSlot: false);
-        final s = ListSignal<int>([], trackPreviousValue: history)
-          ..value = backing;
-        addTearDown(s.dispose);
+        final s = _signalWithBacking(backing, trackPreviousValue: history);
         final last = Computed(() => s.value[1]);
         addTearDown(last.dispose);
-        final seen = <int>[];
-        final effect = Effect(() => seen.add(last.value));
-        addTearDown(effect.dispose);
+        final seen = _recordEffect<int>(() => last.value);
         backing.afterRemoveAt = () {
           s.notifyListeners();
           values[1] = 9;
@@ -1945,15 +1889,11 @@ void main() {
           'history $history', () {
         final values = [1, 2];
         final backing = _RejectingRemovalList(values, changesSlot: true);
-        final s = ListSignal<int>([], trackPreviousValue: history)
-          ..value = backing;
-        addTearDown(s.dispose);
-        final seen = <List<int>>[];
-        final effect = Effect(() {
+        final s = _signalWithBacking(backing, trackPreviousValue: history);
+        final seen = _recordEffect(() {
           final current = s.value;
-          seen.add(List.of(identical(current, backing) ? values : current));
+          return List.of(identical(current, backing) ? values : current);
         });
-        addTearDown(effect.dispose);
         backing.afterRemoveAt = () {
           s
             ..value = [50]
@@ -1983,15 +1923,11 @@ void main() {
           () {
             final values = [1, 2];
             final backing = _RejectingRemovalList(values, changesSlot: true);
-            final s = ListSignal<int>([], trackPreviousValue: history)
-              ..value = backing;
-            addTearDown(s.dispose);
-            final seen = <List<int>>[];
-            final effect = Effect(() {
+            final s = _signalWithBacking(backing, trackPreviousValue: history);
+            final seen = _recordEffect(() {
               final current = s.value;
-              seen.add(List.of(identical(current, backing) ? values : current));
+              return List.of(identical(current, backing) ? values : current);
             });
-            addTearDown(effect.dispose);
             backing.afterRemoveAt = () {
               s
                 ..value = [50]
@@ -2031,15 +1967,11 @@ void main() {
           'history $history', () {
         final values = [1, 2];
         final backing = _ReentrantList(values);
-        final s = ListSignal<int>([], trackPreviousValue: history)
-          ..value = backing;
-        addTearDown(s.dispose);
-        final seen = <List<int>>[];
-        final effect = Effect(() {
+        final s = _signalWithBacking(backing, trackPreviousValue: history);
+        final seen = _recordEffect(() {
           final current = s.value;
-          seen.add(List.of(identical(current, backing) ? values : current));
+          return List.of(identical(current, backing) ? values : current);
         });
-        addTearDown(effect.dispose);
         final intermediate = [51];
         final error = UnsupportedError('append rejected');
         backing.beforeAdd = () {
@@ -2069,14 +2001,10 @@ void main() {
             'one, history $history, restores $restores', () {
           final values = [1, 2];
           final backing = _ReentrantList(values);
-          final s = ListSignal<int>([], trackPreviousValue: history)
-            ..value = backing;
-          addTearDown(s.dispose);
+          final s = _signalWithBacking(backing, trackPreviousValue: history);
           final first = Computed(() => s.value[0]);
           addTearDown(first.dispose);
-          final seen = <int>[];
-          final effect = Effect(() => seen.add(first.value));
-          addTearDown(effect.dispose);
+          final seen = _recordEffect<int>(() => first.value);
           final error = UnsupportedError('append rejected');
           backing.beforeAdd = () {
             if (restores) {
@@ -2115,15 +2043,11 @@ void main() {
             'throws on read $throwsOnRead', () {
           final values = [1, 2];
           final backing = _RejectingRemovalList(values, changesSlot: false);
-          final s = ListSignal<int>([], trackPreviousValue: history)
-            ..value = backing;
-          addTearDown(s.dispose);
-          final seen = <List<int>>[];
-          final effect = Effect(() {
+          final s = _signalWithBacking(backing, trackPreviousValue: history);
+          final seen = _recordEffect(() {
             final current = s.value;
-            seen.add(List.of(identical(current, backing) ? values : current));
+            return List.of(identical(current, backing) ? values : current);
           });
-          addTearDown(effect.dispose);
           backing.afterRemoveAt = () {
             s.value = [50];
             backing.onLength = () {
@@ -2160,14 +2084,10 @@ void main() {
             'transient $transient', () {
           final values = [1, 2];
           final backing = _RejectingRemovalList(values, changesSlot: false);
-          final s = ListSignal<int>([], trackPreviousValue: history)
-            ..value = backing;
-          addTearDown(s.dispose);
+          final s = _signalWithBacking(backing, trackPreviousValue: history);
           final last = Computed(() => s.value.last);
           addTearDown(last.dispose);
-          final seen = <int>[];
-          final effect = Effect(() => seen.add(last.value));
-          addTearDown(effect.dispose);
+          final seen = _recordEffect<int>(() => last.value);
           backing.afterRemoveAt = () {
             s.value = [50];
             void read(int index) {
@@ -2197,8 +2117,7 @@ void main() {
       () {
         final values = [1, 2];
         final backing = _NestedRemoveList(values, failure: false);
-        final s = ListSignal<int>([])..value = backing;
-        addTearDown(s.dispose);
+        final s = _signalWithBacking(backing);
         _interruptResizeLengthSamples(
           backing,
           s,
@@ -2228,9 +2147,7 @@ void main() {
       final s = ListSignal<_Same>([])..value = backing;
       addTearDown(s.dispose);
       final value = backing[0];
-      final seen = <int>[];
-      final effect = Effect(() => seen.add(s.value[0].order));
-      addTearDown(effect.dispose);
+      final seen = _recordEffect<int>(() => s.value[0].order);
 
       Iterable<_Same> input() sync* {
         expect(() => s.removeAt(0), throwsUnsupportedError);
@@ -2245,14 +2162,11 @@ void main() {
     test('a nested append retries a transient final length error', () {
       final values = [1, 2];
       final backing = _NestedRemoveList(values, failure: false);
-      final s = ListSignal<int>([])..value = backing;
-      addTearDown(s.dispose);
-      final seen = <List<int>>[];
-      final effect = Effect(() {
+      final s = _signalWithBacking(backing);
+      final seen = _recordEffect(() {
         s.value;
-        seen.add(List.of(values));
+        return List.of(values);
       });
-      addTearDown(effect.dispose);
       backing.onRemove = () => s.add(3);
       backing.afterAdd = () {
         backing.onLength = () => throw StateError('length unavailable');
@@ -2271,8 +2185,7 @@ void main() {
       test('rejected removal samples the slot after the initial length read, '
           'changed $changesSlot', () {
         final backing = _RejectingRemovalList([1, 2], changesSlot: changesSlot);
-        final s = ListSignal<int>([])..value = backing;
-        addTearDown(s.dispose);
+        final s = _signalWithBacking(backing);
         final seen = <List<int>>[];
         final effect = Effect(() {
           s.value;
@@ -2306,8 +2219,7 @@ void main() {
         final backing = _ReentrantList(
           List<int>.of([1, 2], growable: growable),
         );
-        final s = ListSignal<int>([])..value = backing;
-        addTearDown(s.dispose);
+        final s = _signalWithBacking(backing);
         final seen = <List<int>>[];
         final effect = Effect(() {
           s.value;
@@ -2340,8 +2252,7 @@ void main() {
       test('a rejected removal disregards a length invalidated by a write, '
           'length writes $lengthWrites', () {
         final backing = _StaleLengthRemovalList([1, 2]);
-        final s = ListSignal<int>([])..value = backing;
-        addTearDown(s.dispose);
+        final s = _signalWithBacking(backing);
         final seen = <List<int>>[];
         final effect = Effect(() {
           s.value;
@@ -2381,15 +2292,11 @@ void main() {
             'history $history, partial $partial', () {
           final values = [1, 2];
           final backing = _SnapshotLengthList(values);
-          final s = ListSignal<int>([], trackPreviousValue: history)
-            ..value = backing;
-          addTearDown(s.dispose);
-          final seen = <List<int>>[];
-          final effect = Effect(() {
+          final s = _signalWithBacking(backing, trackPreviousValue: history);
+          final seen = _recordEffect(() {
             s.value;
-            seen.add(List.of(values));
+            return List.of(values);
           });
-          addTearDown(effect.dispose);
           backing.onSnapshotLength = () =>
               throw StateError('length unavailable');
 
@@ -2417,15 +2324,11 @@ void main() {
         final values = [1, 2];
         final backing = _SnapshotLengthList(values);
         final replacement = [4, 5];
-        final s = ListSignal<int>([], trackPreviousValue: history)
-          ..value = backing;
-        addTearDown(s.dispose);
-        final seen = <List<int>>[];
-        final effect = Effect(() {
+        final s = _signalWithBacking(backing, trackPreviousValue: history);
+        final seen = _recordEffect(() {
           final current = s.value;
-          seen.add(List.of(identical(current, backing) ? values : current));
+          return List.of(identical(current, backing) ? values : current);
         });
-        addTearDown(effect.dispose);
         backing.onSnapshotLength = () => throw StateError('length unavailable');
         backing.beforeAdd = () {
           values[0] = 9;
@@ -2446,15 +2349,11 @@ void main() {
             'interrupted length $interruptLength', () {
           final values = [1, 2];
           final backing = _ReentrantList(values);
-          final s = ListSignal<int>([], trackPreviousValue: history)
-            ..value = backing;
-          addTearDown(s.dispose);
-          final seen = <List<int>>[];
-          final effect = Effect(() {
+          final s = _signalWithBacking(backing, trackPreviousValue: history);
+          final seen = _recordEffect(() {
             s.value;
-            seen.add(List.of(values));
+            return List.of(values);
           });
-          addTearDown(effect.dispose);
           if (interruptLength) _interruptResizeLengthSamples(backing, s);
           backing.afterAdd = () {
             backing.onLength = () => throw StateError('length unavailable');
@@ -2484,15 +2383,11 @@ void main() {
             final values = [1, 2];
             final backing = _NestedRemoveList(values, failure: false);
             final replacement = [50];
-            final s = ListSignal<int>([], trackPreviousValue: history)
-              ..value = backing;
-            addTearDown(s.dispose);
-            final seen = <List<int>>[];
-            final effect = Effect(() {
+            final s = _signalWithBacking(backing, trackPreviousValue: history);
+            final seen = _recordEffect(() {
               final current = s.value;
-              seen.add(List.of(identical(current, backing) ? values : current));
+              return List.of(identical(current, backing) ? values : current);
             });
-            addTearDown(effect.dispose);
             _interruptResizeLengthSamples(
               backing,
               s,
@@ -2542,9 +2437,7 @@ void main() {
         final values = [1, 2];
         final replacement = [50];
         final backing = _ReentrantList(values);
-        final s = ListSignal<int>([], trackPreviousValue: history)
-          ..value = backing;
-        addTearDown(s.dispose);
+        final s = _signalWithBacking(backing, trackPreviousValue: history);
         backing.afterAdd = () {
           backing.onLength = () {
             backing.onLength = () => throw StateError('length unavailable');
@@ -2567,9 +2460,7 @@ void main() {
           'history $history', () {
         final backing = _NestedRemoveList([1, 2], failure: false);
         final replacement = [50];
-        final s = ListSignal<int>([], trackPreviousValue: history)
-          ..value = backing;
-        addTearDown(s.dispose);
+        final s = _signalWithBacking(backing, trackPreviousValue: history);
         _interruptResizeLengthSamples(
           backing,
           s,
@@ -2597,15 +2488,11 @@ void main() {
             'error, history $history, interrupted $interrupted', () {
           final values = [1, 2];
           final backing = _RejectingRemovalList(values, changesSlot: true);
-          final s = ListSignal<int>([], trackPreviousValue: history)
-            ..value = backing;
-          addTearDown(s.dispose);
-          final seen = <List<int>>[];
-          final effect = Effect(() {
+          final s = _signalWithBacking(backing, trackPreviousValue: history);
+          final seen = _recordEffect(() {
             s.value;
-            seen.add(List.of(values));
+            return List.of(values);
           });
-          addTearDown(effect.dispose);
           if (interrupted) _interruptResizeLengthSamples(backing, s);
           backing.afterRemoveAt = () {
             var targetReads = 0;
@@ -2634,15 +2521,11 @@ void main() {
         final values = [1, 2];
         final replacement = [50];
         final backing = _RejectingRemovalList(values, changesSlot: true);
-        final s = ListSignal<int>([], trackPreviousValue: history)
-          ..value = backing;
-        addTearDown(s.dispose);
-        final seen = <List<int>>[];
-        final effect = Effect(() {
+        final s = _signalWithBacking(backing, trackPreviousValue: history);
+        final seen = _recordEffect(() {
           final current = s.value;
-          seen.add(List.of(identical(current, backing) ? values : current));
+          return List.of(identical(current, backing) ? values : current);
         });
-        addTearDown(effect.dispose);
         backing.afterRemoveAt = () {
           backing.onRead = (index) {
             if (index != 1) return;
@@ -2666,15 +2549,11 @@ void main() {
         () {
           final values = [1, 2];
           final backing = _ReentrantList(values);
-          final s = ListSignal<int>([], trackPreviousValue: history)
-            ..value = backing;
-          addTearDown(s.dispose);
-          final seen = <List<int>>[];
-          final effect = Effect(() {
+          final s = _signalWithBacking(backing, trackPreviousValue: history);
+          final seen = _recordEffect(() {
             s.value;
-            seen.add(List.of(values));
+            return List.of(values);
           });
-          addTearDown(effect.dispose);
           backing.onRead = (index) {
             if (index != 1) return;
             backing.onRead = null;
@@ -2700,9 +2579,7 @@ void main() {
           ..value = backing;
         addTearDown(s.dispose);
         s[0] = _Same(7);
-        final seen = <int>[];
-        final effect = Effect(() => seen.add(s.value[0].order));
-        addTearDown(effect.dispose);
+        final seen = _recordEffect<int>(() => s.value[0].order);
 
         expect(() => s.removeAt(0), throwsUnsupportedError);
 
@@ -2715,15 +2592,11 @@ void main() {
             'history $history, append $append', () {
           final values = [1, 2];
           final backing = _SnapshotLengthList(values);
-          final s = ListSignal<int>([], trackPreviousValue: history)
-            ..value = backing;
-          addTearDown(s.dispose);
-          final seen = <List<int>>[];
-          final effect = Effect(() {
+          final s = _signalWithBacking(backing, trackPreviousValue: history);
+          final seen = _recordEffect(() {
             s.value;
-            seen.add(List.of(values));
+            return List.of(values);
           });
-          addTearDown(effect.dispose);
           backing.onSnapshotLength = () {
             s[0] = 7;
             backing.onLength = () => s[0] = 8;
@@ -2751,15 +2624,11 @@ void main() {
           'history $history', () {
         final values = [1, 2];
         final backing = _RejectingRemovalList(values, changesSlot: true);
-        final s = ListSignal<int>([], trackPreviousValue: history)
-          ..value = backing;
-        addTearDown(s.dispose);
-        final seen = <List<int>>[];
-        final effect = Effect(() {
+        final s = _signalWithBacking(backing, trackPreviousValue: history);
+        final seen = _recordEffect(() {
           s.value;
-          seen.add(List.of(values));
+          return List.of(values);
         });
-        addTearDown(effect.dispose);
         _interruptResizeLengthSamples(backing, s);
         backing.afterRemoveAt = () {
           backing.onLength = () => throw StateError('length unavailable');
@@ -2783,9 +2652,7 @@ void main() {
       test('a failed length refresh preserves the original removal error, '
           'history $history', () {
         final backing = _RejectingRemovalList([1, 2], changesSlot: false);
-        final s = ListSignal<int>([], trackPreviousValue: history)
-          ..value = backing;
-        addTearDown(s.dispose);
+        final s = _signalWithBacking(backing, trackPreviousValue: history);
         _interruptResizeLengthSamples(
           backing,
           s,
@@ -2814,15 +2681,11 @@ void main() {
             'interrupted retry $interruptRetry', () {
           final values = [1, 2];
           final backing = _RejectingRemovalList(values, changesSlot: true);
-          final s = ListSignal<int>([], trackPreviousValue: history)
-            ..value = backing;
-          addTearDown(s.dispose);
-          final seen = <List<int>>[];
-          final effect = Effect(() {
+          final s = _signalWithBacking(backing, trackPreviousValue: history);
+          final seen = _recordEffect(() {
             s.value;
-            seen.add(List.of(values));
+            return List.of(values);
           });
-          addTearDown(effect.dispose);
           _interruptResizeLengthSamples(
             backing,
             s,
@@ -2858,15 +2721,11 @@ void main() {
           final values = [1, 2];
           final replacement = [4, 5];
           final backing = _ReentrantList(values);
-          final s = ListSignal<int>([], trackPreviousValue: history)
-            ..value = backing;
-          addTearDown(s.dispose);
-          final seen = <List<int>>[];
-          final effect = Effect(() {
+          final s = _signalWithBacking(backing, trackPreviousValue: history);
+          final seen = _recordEffect(() {
             final current = s.value;
-            seen.add(List.of(identical(current, backing) ? values : current));
+            return List.of(identical(current, backing) ? values : current);
           });
-          addTearDown(effect.dispose);
           _interruptResizeLengthSamples(
             backing,
             s,
@@ -2908,8 +2767,7 @@ void main() {
       'a slot read after two interrupted length samples preserves history',
       () {
         final backing = _ReentrantList([1, 2]);
-        final s = ListSignal<int>([])..value = backing;
-        addTearDown(s.dispose);
+        final s = _signalWithBacking(backing);
         _interruptResizeLengthSamples(
           backing,
           s,
@@ -2931,8 +2789,7 @@ void main() {
 
     test('length recovery preserves the error of a rejected removal', () {
       final backing = _RejectingRemovalList([1, 2], changesSlot: false);
-      final s = ListSignal<int>([])..value = backing;
-      addTearDown(s.dispose);
+      final s = _signalWithBacking(backing);
       _interruptResizeLengthSamples(
         backing,
         s,
@@ -2950,14 +2807,11 @@ void main() {
       () {
         final values = [1, 2];
         final backing = _SnapshotLengthList(values);
-        final s = ListSignal<int>([])..value = backing;
-        addTearDown(s.dispose);
-        final seen = <List<int>>[];
-        final effect = Effect(() {
+        final s = _signalWithBacking(backing);
+        final seen = _recordEffect(() {
           s.value;
-          seen.add(List.of(values));
+          return List.of(values);
         });
-        addTearDown(effect.dispose);
         backing.onSnapshotLength = () {
           s[0] = 7;
           backing.onLength = () {
@@ -2978,9 +2832,7 @@ void main() {
       final backing = _RegeneratingRemovalList();
       final s = ListSignal<_Same>([])..value = backing;
       addTearDown(s.dispose);
-      final seen = <int>[];
-      final effect = Effect(() => seen.add(s.value[0].order));
-      addTearDown(effect.dispose);
+      final seen = _recordEffect<int>(() => s.value[0].order);
       backing.onRead = () {
         backing
           ..onRead = null
@@ -2998,8 +2850,7 @@ void main() {
 
     test('a resize during the slot sample does not notify twice', () {
       final backing = _RejectingRemovalList([1, 2], changesSlot: false);
-      final s = ListSignal<int>([])..value = backing;
-      addTearDown(s.dispose);
+      final s = _signalWithBacking(backing);
       final seen = <List<int>>[];
       final effect = Effect(() {
         s.value;
@@ -3030,8 +2881,7 @@ void main() {
 
     test('history is unavailable during an active nested setter', () {
       final backing = _ReentrantList([1, 2]);
-      final s = ListSignal<int>([])..value = backing;
-      addTearDown(s.dispose);
+      final s = _signalWithBacking(backing);
       s[0] = 3;
       final watch = _Watch<List<int>>(s, List.of);
       backing.onWrite = () {
@@ -3051,8 +2901,7 @@ void main() {
 
     test('a nested no-op leaves pending history available afterward', () {
       final backing = _NestedRemoveList([1, 2], failure: false);
-      final s = ListSignal<int>([])..value = backing;
-      addTearDown(s.dispose);
+      final s = _signalWithBacking(backing);
       s[0] = 3;
       backing
         ..onRemove = () {
@@ -3071,8 +2920,7 @@ void main() {
 
     test('append history reflects a write during the initial snapshot', () {
       final backing = _ReentrantList([1, 2]);
-      final s = ListSignal<int>([])..value = backing;
-      addTearDown(s.dispose);
+      final s = _signalWithBacking(backing);
       final watch = _Watch<List<int>>(s, List.of);
       backing.onRead = (index) {
         if (index != 1) return;
@@ -3089,8 +2937,7 @@ void main() {
 
     test('append drops history after two interrupted snapshots', () {
       final backing = _ReentrantList([1, 2]);
-      final s = ListSignal<int>([])..value = backing;
-      addTearDown(s.dispose);
+      final s = _signalWithBacking(backing);
       var writes = 0;
       backing.onRead = (index) {
         if (index == 1) s[0] = 7 + writes++;
@@ -3106,11 +2953,8 @@ void main() {
 
     test('a rejected append after interrupted snapshots preserves history', () {
       final backing = _ReentrantList(List<int>.of([1, 2], growable: false));
-      final s = ListSignal<int>([])..value = backing;
-      addTearDown(s.dispose);
-      final seen = <int>[];
-      final effect = Effect(() => seen.add(s.value[0]));
-      addTearDown(effect.dispose);
+      final s = _signalWithBacking(backing);
+      final seen = _recordEffect<int>(() => s.value[0]);
       var writes = 0;
       backing.onRead = (index) {
         if (index == 1 && writes < 2) s[0] = 7 + writes++;
@@ -3129,9 +2973,7 @@ void main() {
         final original = [1, 2];
         final backing = _ReentrantLengthList(original);
         final replacement = [9, 10, 11];
-        final s = ListSignal<int>([], trackPreviousValue: history)
-          ..value = backing;
-        addTearDown(s.dispose);
+        final s = _signalWithBacking(backing, trackPreviousValue: history);
         final w = _Watch<List<int>>(s, List.of);
         backing.onLength = () => s.value = replacement;
 
@@ -3152,9 +2994,7 @@ void main() {
               1,
               2,
             ], changesSlot: changesSlot);
-            final s = ListSignal<int>([], trackPreviousValue: history)
-              ..value = backing;
-            addTearDown(s.dispose);
+            final s = _signalWithBacking(backing, trackPreviousValue: history);
             final seen = <List<int>>[];
             final effect = Effect(() {
               s.value;
@@ -3192,11 +3032,8 @@ void main() {
       test('an unavailable target slot preserves the original removal error, '
           'index $index', () {
         final backing = _RejectingRemovalList([1, 2], changesSlot: false);
-        final s = ListSignal<int>([])..value = backing;
-        addTearDown(s.dispose);
-        final seen = <int>[];
-        final effect = Effect(() => seen.add(s.value[0]));
-        addTearDown(effect.dispose);
+        final s = _signalWithBacking(backing);
+        final seen = _recordEffect<int>(() => s.value[0]);
         var writes = 0;
         backing.onRead = (readIndex) {
           if (readIndex == 1 && writes < 3) s[0] = 7 + writes++;
@@ -3216,9 +3053,7 @@ void main() {
         final backing = _RegeneratingRemovalList();
         final s = ListSignal<_Same>([])..value = backing;
         addTearDown(s.dispose);
-        final seen = <int>[];
-        final effect = Effect(() => seen.add(s.value[0].order));
-        addTearDown(effect.dispose);
+        final seen = _recordEffect<int>(() => s.value[0].order);
         var writes = 0;
         backing.onRead = () {
           if (writes < 2) s[0] = _Same(7 + writes++);
@@ -3234,11 +3069,8 @@ void main() {
 
     test('a rejected removeLast never compares two different target slots', () {
       final backing = _UnstableLengthRemovalList([1, 2]);
-      final s = ListSignal<int>([])..value = backing;
-      addTearDown(s.dispose);
-      final seen = <int>[];
-      final effect = Effect(() => seen.add(s.value[0]));
-      addTearDown(effect.dispose);
+      final s = _signalWithBacking(backing);
+      final seen = _recordEffect<int>(() => s.value[0]);
       var writes = 0;
       backing.onRead = (index) {
         if (index == 1 && writes < 2) s[0] = 7 + writes++;
@@ -3255,8 +3087,7 @@ void main() {
 
     test('a shrinking nested setter write leaves no lazy history', () {
       final backing = _ReentrantList([1, 2]);
-      final s = ListSignal<int>([])..value = backing;
-      addTearDown(s.dispose);
+      final s = _signalWithBacking(backing);
       s[0] = 3;
       final watch = _Watch<List<int>>(s, List.of);
       List<int>? insideSetter;
@@ -3280,8 +3111,7 @@ void main() {
 
     test('a second nested setter cannot rebuild invalidated lazy history', () {
       final backing = _ReentrantList([1, 2]);
-      final s = ListSignal<int>([])..value = backing;
-      addTearDown(s.dispose);
+      final s = _signalWithBacking(backing);
       s[1] = 3;
       final watch = _Watch<List<int>>(s, List.of);
       backing.onWrite = () {
@@ -3307,8 +3137,7 @@ void main() {
     test('a custom append cannot invent history for a repaired slot', () {
       final elements = <Object>[1, 'unread'];
       final backing = _ReentrantList(elements.cast<int>());
-      final s = ListSignal<int>([])..value = backing;
-      addTearDown(s.dispose);
+      final s = _signalWithBacking(backing);
       final watch = _Watch<List<int>>(s, List.of);
       backing.beforeAdd = () => elements[1] = 7;
 
@@ -3326,8 +3155,7 @@ void main() {
 
     test('a custom append keeps history when it changes an existing slot', () {
       final backing = _ReentrantList([1]);
-      final s = ListSignal<int>([])..value = backing;
-      addTearDown(s.dispose);
+      final s = _signalWithBacking(backing);
       final watch = _Watch<List<int>>(s, List.of);
       backing.beforeAdd = () => backing[0] = 9;
 
@@ -3346,9 +3174,7 @@ void main() {
       test('a custom append keeps history before its nested write, '
           'history $history (#208 item 17)', () {
         final backing = _ReentrantList([1]);
-        final s = ListSignal<int>([], trackPreviousValue: history)
-          ..value = backing;
-        addTearDown(s.dispose);
+        final s = _signalWithBacking(backing, trackPreviousValue: history);
         final watch = _Watch<List<int>>(s, List.of);
         backing.beforeAdd = () => s[0] = 9;
 
@@ -3368,10 +3194,8 @@ void main() {
       test('a custom setter reads history before its own write, '
           'history $history (#208 item 20)', () {
         final backing = _ReentrantList([1, 2]);
-        final s = ListSignal<int>([], trackPreviousValue: history)
-          ..value = backing;
-        addTearDown(s.dispose);
-        s.add(3);
+        final s = _signalWithBacking(backing, trackPreviousValue: history)
+          ..add(3);
         List<int>? insideSetter;
         backing.onWrite = () => insideSetter = s.previousValue;
 
@@ -3386,10 +3210,8 @@ void main() {
           'history $history', () {
         final values = [1, 2];
         final backing = _ReentrantList(values);
-        final s = ListSignal<int>([], trackPreviousValue: history)
-          ..value = backing;
-        addTearDown(s.dispose);
-        s.add(3);
+        final s = _signalWithBacking(backing, trackPreviousValue: history)
+          ..add(3);
 
         List<int>? insideSetter;
         backing.onWrite = () {
@@ -3410,9 +3232,7 @@ void main() {
       test('a custom append reads earlier history after adding its element, '
           'history $history', () {
         final backing = _ReentrantList([1]);
-        final s = ListSignal<int>([], trackPreviousValue: history)
-          ..value = backing;
-        addTearDown(s.dispose);
+        final s = _signalWithBacking(backing, trackPreviousValue: history);
         s[0] = 9;
         List<int>? insideAppend;
         backing.afterAdd = () => insideAppend = s.previousValue;
@@ -3442,8 +3262,7 @@ void main() {
     test('an unreadable cast does not block a nested write during append', () {
       final elements = <Object>[1, 'unread'];
       final backing = _ReentrantList(elements.cast<int>());
-      final s = ListSignal<int>([])..value = backing;
-      addTearDown(s.dispose);
+      final s = _signalWithBacking(backing);
       backing.beforeAdd = () => s[0] = 9;
 
       s.add(3);
@@ -3454,9 +3273,7 @@ void main() {
 
     test('a slot write after an append still reads only its slot', () {
       final backing = _PointList(List.generate(100, (i) => i));
-      final s = ListSignal<int>([])..value = backing;
-      addTearDown(s.dispose);
-      s.add(100);
+      final s = _signalWithBacking(backing)..add(100);
       backing.reads = 0;
 
       s[50] = -1;
@@ -3554,8 +3371,7 @@ void main() {
     test('a lazy list write that writes through the signal keeps no '
         'previous value', () {
       final backing = _ReentrantList([1, 2]);
-      final s = ListSignal<int>([])..value = backing;
-      addTearDown(s.dispose);
+      final s = _signalWithBacking(backing);
       var calls = 0;
       s.addListener(() => calls++);
       backing.onWrite = () => s[1] = 8;
@@ -3609,8 +3425,7 @@ void main() {
           'reads before it', () {
         final before = List.generate(100, (i) => i);
         final backing = _PointList(before.toList());
-        final s = ListSignal<int>([])..value = backing;
-        addTearDown(s.dispose);
+        final s = _signalWithBacking(backing);
         write(s);
         final readsAfterWrite = backing.reads;
         expect(readsAfterWrite, lessThanOrEqualTo(maxReads));
@@ -3825,8 +3640,7 @@ void main() {
 
     test('an addListener listener does not build history', () {
       final backing = _PointList(List.generate(100, (i) => i));
-      final s = ListSignal<int>([])..value = backing;
-      addTearDown(s.dispose);
+      final s = _signalWithBacking(backing);
       var calls = 0;
       void listener() => calls++;
       s.addListener(listener);
@@ -3903,9 +3717,7 @@ void main() {
 
     test('custom list add does not reread the backing for history', () {
       final backing = _PointList(List.generate(100, (i) => i));
-      final s = ListSignal<int>([])..value = backing;
-      addTearDown(s.dispose);
-      s.add(-1);
+      final s = _signalWithBacking(backing)..add(-1);
       final reads = backing.reads;
       expect(s.untrackedHasPreviousValue, isTrue);
       expect(s.hasPreviousValue, isTrue);
@@ -4005,9 +3817,7 @@ void main() {
     test('toString keeps 21 previous items pending after a removal', () {
       final before = List.generate(21, (i) => i);
       final backing = _PointList([...before]);
-      final s = ListSignal<int>([])..value = backing;
-      addTearDown(s.dispose);
-      s.removeLast();
+      final s = _signalWithBacking(backing)..removeLast();
       backing
         ..reads = 0
         ..toString();
@@ -4024,9 +3834,7 @@ void main() {
     test('history reads track the signal once', () {
       final s = ListSignal([1]);
       addTearDown(s.dispose);
-      final seen = <List<int>?>[];
-      final effect = Effect(() => seen.add(s.previousValue));
-      addTearDown(effect.dispose);
+      final seen = _recordEffect<List<int>?>(() => s.previousValue);
       s.add(2);
       expect(s.untrackedPreviousValue, same(seen.last));
       expect(seen, [
@@ -4115,8 +3923,7 @@ void main() {
 
     test('removeLast saves its history without an indexed read', () {
       final backing = _SequentialList([1, 2, 3]);
-      final s = ListSignal<int>([])..value = backing;
-      addTearDown(s.dispose);
+      final s = _signalWithBacking(backing);
       backing.reads = 0;
       expect(s.removeLast(), 3);
       expect(backing.reads, 0);
@@ -4135,8 +3942,7 @@ void main() {
         ]) {
       test('the first history read after $name reads the list once', () {
         final backing = _SequentialList([1, 2, 3, 4]);
-        final s = ListSignal<int>([])..value = backing;
-        addTearDown(s.dispose);
+        final s = _signalWithBacking(backing);
         write(s);
         backing.reads = 0;
         final previous = s.previousValue!;

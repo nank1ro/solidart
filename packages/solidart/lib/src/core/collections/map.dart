@@ -700,8 +700,9 @@ class MapSignal<K, V> extends Signal<Map<K, V>>
       ),
       copyReplacementBaseline: equals ? _copyReplacementMap : null,
       bulkVersion: _pointCallbackVersion(map),
-      deferReplacementWrite: deferWrite,
-      keepBulkVersion: deferWrite,
+      replacementWrite: deferWrite
+          ? _ReplacementWrite.deferredPoint
+          : _ReplacementWrite.immediate,
     );
   }
 
@@ -727,7 +728,7 @@ class MapSignal<K, V> extends Signal<Map<K, V>>
           return remove;
         }),
         bulkVersion: (length) => length - backing.length,
-        deferReplacementWrite: true,
+        replacementWrite: _ReplacementWrite.deferred,
       );
     }
     // The backing can remove an entry before calling the next predicate.
@@ -814,8 +815,9 @@ class MapSignal<K, V> extends Signal<Map<K, V>>
           (calledIfAbsent && map.containsKey(key)),
       copyReplacementBaseline: equals ? _copyReplacementMap : null,
       bulkVersion: _pointCallbackVersion(map),
-      deferReplacementWrite: deferWrite,
-      keepBulkVersion: deferWrite,
+      replacementWrite: deferWrite
+          ? _ReplacementWrite.deferredPoint
+          : _ReplacementWrite.immediate,
     );
   }
 
@@ -915,7 +917,7 @@ class MapSignal<K, V> extends Signal<Map<K, V>>
       copyReplacementBaseline: _copyReplacementMap,
       copyOriginalReplacementBaseline: (_) => copyOriginal(),
       bulkVersion: (_) => version,
-      deferReplacementWrite: true,
+      replacementWrite: _ReplacementWrite.deferred,
     );
   }
 
@@ -993,14 +995,10 @@ class MapSignal<K, V> extends Signal<Map<K, V>>
   Map<K, V> _copyPrevious(Map<K, V> map) => Map<K, V>.of(map);
 
   @override
-  bool Function(Map<K, V>, Map<K, V>) get _restoredContentsDiffer =>
-      _replacementContentsDiffer;
-
-  @override
   ({Map<K, V>? previous, bool Function(Map<K, V>) differs})?
   _captureRestoredContents(Map<K, V> collection) {
     if (_isDefaultBacking(collection)) {
-      return super._captureRestoredContents(collection);
+      return _copyRestoredContents(collection, _replacementContentsDiffer);
     }
     final replacement = _snapshotReplacement(collection);
     if (replacement == null) {
