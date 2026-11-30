@@ -23,14 +23,20 @@ class _User {
 }
 
 /// Connects to this isolate's VM service and enables DevTools events.
-Future<VmService> _connect() async {
+///
+/// Returns null and skips the test when the VM service is unavailable, as in
+/// `flutter test` without `--coverage` or `--enable-vmservice`.
+Future<VmService?> _connect() async {
   final info = await dev.Service.controlWebServer(
     enable: true,
     silenceOutput: true,
   );
-  final service = await vmServiceConnectUri(
-    info.serverWebSocketUri!.toString(),
-  );
+  final uri = info.serverWebSocketUri;
+  if (uri == null) {
+    markTestSkipped('The VM service is unavailable.');
+    return null;
+  }
+  final service = await vmServiceConnectUri(uri.toString());
   addTearDown(service.dispose);
   await service.streamListen(EventStreams.kExtension);
 
@@ -59,7 +65,9 @@ void main() {
   ]) {
     test('a map event keeps both entries with key text $keyText', () async {
       final name = 'map with colliding key text $keyText';
-      final updated = _nextUpdate(await _connect(), name);
+      final service = await _connect();
+      if (service == null) return;
+      final updated = _nextUpdate(service, name);
       final map = MapSignal<Object, int>({
         firstKey: 10,
         secondKey: 20,
@@ -82,7 +90,9 @@ void main() {
 
   test('a map event keeps unique string keys in a JSON object', () async {
     const name = 'map with string keys';
-    final updated = _nextUpdate(await _connect(), name);
+    final service = await _connect();
+    if (service == null) return;
+    final updated = _nextUpdate(service, name);
     final map = MapSignal<String, Object>({'count': 1}, name: name);
     addTearDown(map.dispose);
 
