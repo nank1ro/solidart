@@ -224,4 +224,59 @@ void main() {
       );
     }
   });
+
+  group('the SetSignal constructor', () {
+    for (final (name, input) in <(String, Iterable<_User>)>[
+      ('set', <_Admin>{_Admin(0)}),
+      ('list', <_Admin>[_Admin(0)]),
+    ]) {
+      test('copies a narrower $name into the declared type', () {
+        final signal = SetSignal<_User?>(input)
+          ..add(_User(1))
+          ..add(null);
+        addTearDown(signal.dispose);
+
+        expect(signal.untrackedValue, {_Admin(0), _User(1), null});
+        expect(signal.untrackedPreviousValue, {_Admin(0), _User(1)});
+        expect(input, [_Admin(0)]);
+      });
+    }
+
+    test('copies a const set into the declared type', () {
+      final signal = SetSignal<num>(const <int>{1})..add(1.5);
+      addTearDown(signal.dispose);
+
+      expect(signal.untrackedValue, {1, 1.5});
+    });
+
+    for (final (name, input) in <(String, Iterable<_User>)>[
+      ('unmodifiable set', Set<_Admin>.unmodifiable({_Admin(0)})),
+    ]) {
+      test('copies a narrower $name into the declared type', () {
+        final signal = SetSignal<_User?>(input)..add(_User(1));
+        addTearDown(signal.dispose);
+
+        expect(signal.untrackedValue, {_Admin(0), _User(1)});
+      });
+    }
+
+    test('keeps the equality of an identity set', () {
+      final first = _User(1);
+      final signal = SetSignal<_User>(Set.identity()..add(first));
+      addTearDown(signal.dispose);
+
+      expect(signal.add(_User(1)), isTrue);
+      expect(signal.add(first), isFalse);
+      expect(signal.length, 2);
+    });
+
+    test('keeps the order of a sorted set', () {
+      final signal = SetSignal<int>(SplayTreeSet.of([3, 1]));
+      addTearDown(signal.dispose);
+
+      signal.add(2);
+
+      expect(signal.toList(), [1, 2, 3]);
+    });
+  });
 }

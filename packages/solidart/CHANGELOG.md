@@ -2,7 +2,7 @@
 
 - **FIX**: An in-place change releases a replaced backing collection once it is no longer needed for history, including when the last subscriber leaves during a batch ([#211](https://github.com/nank1ro/solidart/issues/211)).
 - **FIX**: When a `MapSignal.update` callback replaces a map with `equals: true` inside a batch, the write to the outgoing map no longer hides the replacement from effects. A batch that restores equal contents still skips the notification ([#208](https://github.com/nank1ro/solidart/issues/208)).
-- **FIX**: `ListSignal<T>(values)` copies the values into a growable `List<T>`. So a list built from a narrower list, for example `ListSignal<num>(<int>[1])`, accepts any value of type `T`.
+- **FIX**: `ListSignal<T>(values)` copies the values into a growable `List<T>`. So a list built from a narrower list, for example `ListSignal<num>(<int>[1])`, accepts any value of type `T`. `SetSignal<T>(values)` does the same for a set literal, a `LinkedHashSet`, a set from `Set.unmodifiable` or another iterable. Other sets, for example an identity, custom-equality, sorted, `HashSet` or wrapper set, keep their kind and their element type.
 - **FIX**: DevTools keeps every entry of a map that cannot be encoded as JSON directly when its keys serialize to the same text, for example two objects with the same `toString()`. If the keys cannot form a JSON object, DevTools shows the map as text.
 - **PERF**: `ListSignal.contains`, `ListSignal.indexOf` and `MapSignal.forEach` read the signal once and then use the backing collection. `SetSignal` with `equals: true` compares lengths before it hashes elements ([#211](https://github.com/nank1ro/solidart/issues/211)).
 

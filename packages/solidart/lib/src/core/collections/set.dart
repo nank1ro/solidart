@@ -36,7 +36,22 @@ class SetSignal<E> extends Signal<Set<E>>
 
     /// {@macro SignalBase.trackPreviousValue}
     super.trackPreviousValue,
-  }) : super(initialValue.toSet());
+  }) : super(_copyInitial(initialValue));
+
+  /// A copy of [elements] that accepts any value of type [E].
+  ///
+  /// A set whose `toSet` copy is not a default set (identity, custom equality
+  /// or sorted) keeps its kind. Any other input is copied into a `Set<E>`,
+  /// because its element type can be narrower than [E].
+  static Set<E> _copyInitial<E>(Iterable<E> elements) {
+    if (elements is! Set<E>) return Set<E>.of(elements);
+    // `toSet` keeps the kind of an identity, custom-equality or sorted set.
+    // An empty `toSet` of a lazy iterable is a default set of the same
+    // element type, so it tells whether the copy is a default set.
+    final copy = elements.toSet();
+    final isDefault = copy.runtimeType == elements.take(0).toSet().runtimeType;
+    return isDefault ? Set<E>.of(copy) : copy;
+  }
 
   @override
   Set<E> updateValue(Set<E> Function(Set<E> value) callback) =>
