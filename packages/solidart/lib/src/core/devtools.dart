@@ -20,7 +20,7 @@ var _devToolsEventDepth = 0;
 
 bool get _isBuildingDevToolsEvent => _devToolsEventDepth > 0;
 
-dynamic _toJson(Object? obj) {
+String _toJson(Object? obj) {
   try {
     return jsonEncode(obj);
   } catch (e) {
@@ -31,9 +31,20 @@ dynamic _toJson(Object? obj) {
       return obj.map(_toJson).toList().toString();
     }
     if (obj is Map) {
-      return obj
-          .map((key, value) => MapEntry(_toJson(key), _toJson(value)))
-          .toString();
+      // Distinct keys can encode to the same text, so build the text from
+      // the entries instead of a map with the encoded keys.
+      final entries = <String>[];
+      final keys = <String>{};
+      var isJsonObject = true;
+      for (final MapEntry(:key, :value) in obj.entries) {
+        final encodedKey = _toJson(key);
+        isJsonObject =
+            isJsonObject && encodedKey.startsWith('"') && keys.add(encodedKey);
+        entries.add('$encodedKey: ${_toJson(value)}');
+      }
+      final text = '{${entries.join(', ')}}';
+      // A JSON object needs unique string keys. Otherwise send the text.
+      return isJsonObject ? text : jsonEncode(text);
     }
     return jsonEncode(obj.toString());
   }
