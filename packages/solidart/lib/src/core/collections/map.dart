@@ -257,6 +257,10 @@ class MapSignal<K, V> extends Signal<Map<K, V>>
     return _value.values;
   }
 
+  /// Applies [action] to each key/value pair in the map.
+  @override
+  void forEach(void Function(K key, V value) action) => _value.forEach(action);
+
   /// Removes [key] and its associated value, if present, from the map.
   ///
   /// Returns the value associated with `key` before it was removed.
