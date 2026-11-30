@@ -36,7 +36,7 @@ class ListSignal<E> extends Signal<List<E>>
 
     /// {@macro SignalBase.trackPreviousValue}
     super.trackPreviousValue,
-  }) : super(initialValue.toList());
+  }) : super(List<E>.of(initialValue));
 
   @override
   List<E> updateValue(List<E> Function(List<E> value) callback) {
@@ -137,6 +137,18 @@ class ListSignal<E> extends Signal<List<E>>
   @override
   E operator [](int index) {
     return _value[index];
+  }
+
+  /// Whether the list contains an element equal to [element].
+  @override
+  bool contains(Object? element) => _value.contains(element);
+
+  /// The first index at or after [start] with an element equal to [element],
+  /// or -1 if no element matches.
+  @override
+  int indexOf(Object? element, [int start = 0]) {
+    // A typed backing's indexOf can reject queries outside its element type.
+    return _value.indexWhere((item) => item == element, start);
   }
 
   /// Sets the value at the given [index] in the list to [value].
@@ -367,24 +379,10 @@ class ListSignal<E> extends Signal<List<E>>
     return _value.sublist(start, end);
   }
 
-  /// Returns a view of this list as a list of [R] instances.
+  /// Copies the elements into a new [ListSignal] of [R] instances.
   ///
-  /// If this list contains only instances of [R], all read operations
-  /// will work correctly. If any operation tries to read an element
-  /// that is not an instance of [R], the access will throw instead.
-  ///
-  /// Elements added to the list (e.g., by using [add] or [addAll])
-  /// must be instances of [R] to be valid arguments to the adding function,
-  /// and they must also be instances of [E] to be accepted by
-  /// this list as well.
-  ///
-  /// Methods which accept `Object?` as argument, like [contains] and [remove],
-  /// will pass the argument directly to the this list's method
-  /// without any checks.
-  /// That means that you can do `listOfStrings.cast<int>().remove("a")`
-  /// successfully, even if it looks like it shouldn't have any effect.
-  ///
-  /// Typically implemented as `List.castFrom<E, R>(this)`.
+  /// This reads the entire list before returning. An element of another
+  /// type can throw while building the copy.
   @override
   List<R> cast<R>() => ListSignal(_value.cast<R>());
 
